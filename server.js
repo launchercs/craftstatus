@@ -1,6 +1,22 @@
 /**
  * CraftStatus — Zero-Dependency Minecraft Status API  v3.8.2
  * ------------------------------------------------------------------
+ * Changelog v3.9.1:
+ *  - NEW: لوگوی اختصاصی (بلوک پیکسلی) — /icon.svg /icon.png /icon-192.png /apple-touch-icon.png
+ *  - NEW: تصویر اشتراک‌گذاری /og.png (پیش‌نمایش لینک در تلگرام/دیسکورد/توییتر) + متاتگ‌های OG
+ *  - NEW: /manifest.webmanifest (نصب روی صفحه‌ی اصلی گوشی) و /robots.txt
+ *  - تمام تصویرها با کد خالص + zlib ساخته می‌شوند؛ بدون dependency
+ * Changelog v3.9.0:
+ *  - NEW: /api/badge?host=... → badge SVG (README/دیسکورد/سایت)
+ *  - NEW: آیکون inline، تم پیش‌فرض بر اساس سیستم، نسخه‌ی فوتر از VERSION
+ *  - FIX: نشان LIVE روی بج «آنلاین» می‌افتاد
+ *  - FIX: پاسخ کهنه‌ی check() روی پاسخ جدید می‌نشست؛ خطای غیر-JSON (502) پیام روشن می‌دهد
+ *  - FIX: سقف حافظه‌ی کش (۲۴MB) به‌خاطر favicon؛ /favicon.ico دیگر ۴۰۴/rate-limit نمی‌شود
+ *  - SEC: X-Content-Type-Options؛ retry_after در پاسخ ۴۲۹
+ * Changelog v3.8.3:
+ *  - FIX (Termux/Android): اگر resolver سیستم خالی/loopback بود، 1.1.1.1 و 8.8.8.8 ست می‌شود
+ *    (وگرنه SRV و /api/dns کار نمی‌کردند)؛ قابل تنظیم با DNS_SERVERS
+ *  - FIX: خطای موقت DNS دیگر به‌عنوان «SRV ندارد» کش نمی‌شود
  * Changelog v3.8.2:
  *  - FIX: SRV رکورد Java دیگر روی Bedrock / پورت صریح / fallback اعمال نمی‌شود (IP اشتباه)
  *  - FIX: استایل کامپوننت‌های JSON در MOTD به sibling بعدی نشت نمی‌کند
@@ -28,12 +44,13 @@
 const http  = require("http");
 const net   = require("net");
 const dgram = require("dgram");
+const zlib  = require("zlib");
 const dns   = require("dns").promises;
 
 // =====================================================================
 // Version + Config
 // =====================================================================
-const VERSION = "3.8.2";
+const VERSION = "3.9.1";
 
 const PORT         = Number.isFinite(Number(process.env.PORT)) ? Number(process.env.PORT) : 3000;
 const BIND         = process.env.BIND || "0.0.0.0";
@@ -102,6 +119,28 @@ function withTimeout(promise, ms, code) {
     );
   });
 }
+
+// اندروید/Termux فایل /etc/resolv.conf ندارد؛ Node (c-ares) آن‌وقت فقط 127.0.0.1 را
+// امتحان می‌کند و dns.resolveSrv / resolve4 با ECONNREFUSED شکست می‌خورند (SRV کار نمی‌کند).
+// راه‌حل: اگر resolver سیستم خالی/فقط loopback بود، resolverهای عمومی ست می‌شود.
+// با متغیر محیطی می‌شود دستی تعیین کرد:  DNS_SERVERS=1.1.1.1,8.8.8.8
+function configureDnsServers() {
+  const fromEnv = (process.env.DNS_SERVERS || "").split(",").map(x => x.trim()).filter(Boolean);
+  let current = [];
+  try { current = dns.getServers(); } catch (_) {}
+  const loopbackOnly = current.every(x => x === "127.0.0.1" || x === "::1");
+  try {
+    if (fromEnv.length) { dns.setServers(fromEnv); return "env: " + fromEnv.join(", "); }
+    if (!current.length || loopbackOnly) {
+      dns.setServers(["1.1.1.1", "8.8.8.8"]);
+      return "fallback: 1.1.1.1, 8.8.8.8";
+    }
+  } catch (e) {
+    console.error("[dns] could not set servers:", e && e.message ? e.message : e);
+  }
+  return "system: " + current.join(", ");
+}
+const DNS_MODE = configureDnsServers();
 
 function safeResolveSrv(name) {
   return withTimeout(dns.resolveSrv(name), DNS_TIMEOUT_MS, "DNS_TIMEOUT");
@@ -275,6 +314,8 @@ function evictOldest(map, max) {
   }
 }
 
+const TRANSIENT_SRV_ERROR = Symbol("transient-srv-error");
+
 async function resolveMinecraftSRV(host) {
   if (net.isIP(host)) return null;
   if (!host.includes(".")) return null;
@@ -290,7 +331,12 @@ async function resolveMinecraftSRV(host) {
       priority: best.priority,
       weight: best.weight
     };
-  } catch (_) { return null; }
+  } catch (e) {
+    // «رکورد وجود ندارد» قطعی است و کش می‌شود؛ خطای موقت resolver نه
+    const code = e && e.code;
+    if (code === "ENODATA" || code === "ENOTFOUND" || code === "ENOENT") return null;
+    return TRANSIENT_SRV_ERROR;
+  }
 }
 
 async function resolveMinecraftSRVCached(host) {
@@ -302,6 +348,7 @@ async function resolveMinecraftSRVCached(host) {
     return e.value;
   }
   const val = await resolveMinecraftSRV(host);
+  if (val === TRANSIENT_SRV_ERROR) return null;   // کش نکن؛ دفعه‌ی بعد دوباره تلاش شود
   if (srvCache.size >= SRV_CACHE_MAX) evictOldest(srvCache, SRV_CACHE_MAX);
   srvCache.set(key, { value: val, expiresAt: Date.now() + SRV_TTL });
   return val;
@@ -546,18 +593,35 @@ function pingBedrock(pinnedIp, port, timeout) {
 // =====================================================================
 const cache = new Map();
 
+// سقف حافظه: favicon تا 256KB می‌تواند باشد؛ ۵۰۰ ورودی بدون سقف بایتی روی گوشی/پلن رایگان سنگین است
+const CACHE_MAX_BYTES = 24 * 1024 * 1024;
+let cacheBytes = 0;
+
+function approxSize(v) {
+  try { return JSON.stringify(v).length; } catch (_) { return 4096; }
+}
+
 function cacheGet(key) {
   const e = cache.get(key);
   if (!e) return null;
-  if (Date.now() > e.expiresAt) { cache.delete(key); return null; }
   cache.delete(key);
+  if (Date.now() > e.expiresAt) { cacheBytes -= e.size; return null; }
   cache.set(key, e);
   return e.value;
 }
 
 function cacheSet(key, value) {
-  if (cache.size >= CACHE_MAX) evictOldest(cache, CACHE_MAX);
-  cache.set(key, { value, expiresAt: Date.now() + CACHE_TTL });
+  const old = cache.get(key);
+  if (old) { cache.delete(key); cacheBytes -= old.size; }
+  const size = approxSize(value);
+  while (cache.size > 0 && (cache.size >= CACHE_MAX || cacheBytes + size > CACHE_MAX_BYTES)) {
+    const k = cache.keys().next().value;
+    const e = cache.get(k);
+    cache.delete(k);
+    if (e) cacheBytes -= e.size;
+  }
+  cache.set(key, { value, expiresAt: Date.now() + CACHE_TTL, size });
+  cacheBytes += size;
 }
 
 // =====================================================================
@@ -1041,7 +1105,8 @@ function sendJson(res, status, obj, extraHeaders) {
   const headers = Object.assign({
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(body),
-    "Cache-Control": "no-store"
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff"
   }, corsHeaders(), extraHeaders || {});
   res.writeHead(status, headers);
   res.end(body);
@@ -1051,7 +1116,8 @@ function sendHtml(res, html) {
   res.writeHead(200, {
     "Content-Type": "text/html; charset=utf-8",
     "Content-Length": Buffer.byteLength(html),
-    "Cache-Control": "no-store"
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff"
   });
   res.end(html);
 }
@@ -1071,6 +1137,247 @@ function rejectIfBodyTooLarge(req, res) {
 }
 
 // =====================================================================
+// Brand assets (zero-dependency): icon.svg / icon*.png / og.png / manifest
+// لوگو یک «بلوک» پیکسلی سبز با نقطه‌ی وضعیت است (طرح اختصاصی). همه چیز از یک ASCII-art ساخته می‌شود.
+// =====================================================================
+
+const LOGO_PALETTE = {
+  ".": null,
+  o: [8, 24, 14],       // outline
+  H: [134, 239, 172],   // highlight
+  g: [74, 222, 128],    // main green
+  m: [34, 197, 94],     // mid green
+  d: [21, 128, 61],     // dark green
+  D: [20, 83, 45],      // deep green
+  w: [236, 253, 245],   // white dot
+  c: [74, 237, 217]     // cyan dot
+};
+const LOGO_ART = [
+  "................",
+  "..oooooooooooo..",
+  ".oHHHHHHHHHHHHo.",
+  ".oHggmgggmgggdo.",
+  ".oHgmgggdgggmdo.",
+  ".oHggggmgggdgdo.",
+  ".oHgdggggmggmdo.",
+  ".oHggggmgggddDo.",
+  ".oHmgggggdgmdDo.",
+  ".oHgggdggggdDDo.",
+  ".oHggmgggmgdDDo.",
+  ".oHgggggggdDDoo.",
+  ".oHgmgdgmdDDo...",
+  ".oddddddDDDo....",
+  "..oooooooooo....",
+  "................"
+];
+
+function crcTable() {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    t[n] = c >>> 0;
+  }
+  return t;
+}
+const CRC_T = crcTable();
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC_T[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
+  const td = Buffer.concat([Buffer.from(type, "ascii"), data]);
+  const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(td));
+  return Buffer.concat([len, td, crc]);
+}
+function encodePng(w, h, rgba) {
+  const raw = Buffer.alloc((w * 4 + 1) * h);
+  for (let y = 0; y < h; y++) {
+    raw[y * (w * 4 + 1)] = 0;
+    rgba.copy(raw, y * (w * 4 + 1) + 1, y * w * 4, (y + 1) * w * 4);
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", zlib.deflateSync(raw, { level: 9 })),
+    pngChunk("IEND", Buffer.alloc(0))
+  ]);
+}
+
+class Canvas {
+  constructor(w, h) { this.w = w; this.h = h; this.buf = Buffer.alloc(w * h * 4); }
+  px(x, y, c, a) {
+    if (x < 0 || y < 0 || x >= this.w || y >= this.h) return;
+    const i = (y * this.w + x) * 4;
+    const al = (a === undefined ? 255 : a) / 255;
+    if (al >= 1) { this.buf[i] = c[0]; this.buf[i+1] = c[1]; this.buf[i+2] = c[2]; this.buf[i+3] = 255; return; }
+    const ba = this.buf[i+3] / 255, oa = al + ba * (1 - al);
+    if (oa <= 0) return;
+    for (let k = 0; k < 3; k++) this.buf[i+k] = Math.round((c[k] * al + this.buf[i+k] * ba * (1 - al)) / oa);
+    this.buf[i+3] = Math.round(oa * 255);
+  }
+  rect(x, y, w, h, c, a) {
+    for (let yy = Math.max(0, y); yy < Math.min(this.h, y + h); yy++)
+      for (let xx = Math.max(0, x); xx < Math.min(this.w, x + w); xx++) this.px(xx, yy, c, a);
+  }
+  art(rows, palette, x, y, s) {
+    for (let r = 0; r < rows.length; r++)
+      for (let q = 0; q < rows[r].length; q++) {
+        const c = palette[rows[r][q]];
+        if (c) this.rect(x + q * s, y + r * s, s, s, c);
+      }
+  }
+  text(str, x, y, s, c) {
+    let cx = x;
+    for (const ch of str) {
+      const g = FONT[ch];
+      if (g) for (let r = 0; r < 7; r++) for (let q = 0; q < 5; q++)
+        if (g[r][q] === "1") this.rect(cx + q * s, y + r * s, s, s, c);
+      cx += 6 * s;
+    }
+  }
+  png() { return encodePng(this.w, this.h, this.buf); }
+}
+
+const FONT = (() => {
+  const g = {
+    A: "01110 10001 10001 11111 10001 10001 10001", B: "11110 10001 10001 11110 10001 10001 11110",
+    C: "01110 10001 10000 10000 10000 10001 01110", D: "11110 10001 10001 10001 10001 10001 11110",
+    E: "11111 10000 10000 11110 10000 10000 11111", F: "11111 10000 10000 11110 10000 10000 10000",
+    G: "01110 10001 10000 10111 10001 10001 01111", H: "10001 10001 10001 11111 10001 10001 10001",
+    I: "01110 00100 00100 00100 00100 00100 01110", J: "00111 00010 00010 00010 00010 10010 01100",
+    K: "10001 10010 10100 11000 10100 10010 10001", L: "10000 10000 10000 10000 10000 10000 11111",
+    M: "10001 11011 10101 10101 10001 10001 10001", N: "10001 11001 10101 10011 10001 10001 10001",
+    O: "01110 10001 10001 10001 10001 10001 01110", P: "11110 10001 10001 11110 10000 10000 10000",
+    R: "11110 10001 10001 11110 10100 10010 10001", S: "01111 10000 10000 01110 00001 00001 11110",
+    T: "11111 00100 00100 00100 00100 00100 00100", U: "10001 10001 10001 10001 10001 10001 01110",
+    V: "10001 10001 10001 10001 10001 01010 00100", W: "10001 10001 10001 10101 10101 11011 10001",
+    X: "10001 10001 01010 00100 01010 10001 10001", Y: "10001 10001 01010 00100 00100 00100 00100",
+    Z: "11111 00001 00010 00100 01000 10000 11111", "+": "00000 00100 00100 11111 00100 00100 00000",
+    "-": "00000 00000 00000 11111 00000 00000 00000", " ": "00000 00000 00000 00000 00000 00000 00000"
+  };
+  const out = {};
+  for (const k in g) out[k] = g[k].split(" ");
+  return out;
+})();
+
+function roundedMask(cv, radius) {
+  const w = cv.w, h = cv.h;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const dx = Math.max(radius - x, 0, x - (w - 1 - radius));
+    const dy = Math.max(radius - y, 0, y - (h - 1 - radius));
+    if (dx * dx + dy * dy > radius * radius) cv.buf[(y * w + x) * 4 + 3] = 0;
+  }
+}
+
+// آیکون مربعی: پس‌زمینه‌ی تیره + بلوک + نقطه‌ی وضعیت
+function drawIcon(size, rounded) {
+  const cv = new Canvas(size, size);
+  cv.rect(0, 0, size, size, [15, 20, 17]);
+  const s = Math.floor(size / 16);
+  const off = Math.floor((size - s * 16) / 2);
+  cv.art(LOGO_ART, LOGO_PALETTE, off, off, s);
+  // نقطه‌ی وضعیت (گوشه‌ی پایین-راست)
+  const cx = off + s * 12, cy = off + s * 12, r = Math.round(s * 2.1);
+  for (let y = -r - s; y <= r + s; y++) for (let x = -r - s; x <= r + s; x++) {
+    const d = Math.sqrt(x * x + y * y);
+    if (d <= r + s) cv.px(cx + x, cy + y, [15, 20, 17]);
+    if (d <= r) cv.px(cx + x, cy + y, d <= r * 0.45 ? LOGO_PALETTE.w : LOGO_PALETTE.c);
+  }
+  if (rounded) roundedMask(cv, Math.round(size * 0.2));
+  return cv;
+}
+
+function buildOgPng() {
+  const W = 1200, H = 630;
+  const cv = new Canvas(W, H);
+  cv.rect(0, 0, W, H, [15, 15, 15]);
+  // شبکه‌ی پیکسلی محو
+  for (let y = 0; y < H; y += 30) for (let x = 0; x < W; x += 30) if (((x / 30) + (y / 30)) % 2 === 0) cv.rect(x, y, 30, 30, [20, 22, 21]);
+  // نوار پایین
+  cv.rect(0, H - 18, W, 18, [34, 197, 94]);
+  cv.rect(0, H - 18, 400, 18, [74, 237, 217]);
+  // لوگو
+  const icon = drawIcon(320, true);
+  for (let y = 0; y < 320; y++) for (let x = 0; x < 320; x++) {
+    const i = (y * 320 + x) * 4;
+    if (icon.buf[i + 3]) cv.px(90 + x, 150 + y, [icon.buf[i], icon.buf[i+1], icon.buf[i+2]], icon.buf[i + 3]);
+  }
+  // متن
+  cv.text("CRAFT", 470, 175, 9, [236, 253, 245]);
+  cv.text("STATUS", 470 + 5 * 54, 175, 9, [74, 222, 128]);
+  cv.text("MINECRAFT SERVER STATUS", 472, 290, 5, [148, 163, 184]);
+  cv.text("JAVA + BEDROCK", 472, 350, 5, [74, 237, 217]);
+  // میله‌های پینگ
+  const bars = [26, 46, 66, 92, 66, 46, 76, 108];
+  bars.forEach((b, i) => cv.rect(472 + i * 40, 560 - b, 28, b, i % 3 === 2 ? [250, 204, 21] : [74, 222, 128]));
+  return cv.png();
+}
+
+function buildIconSvg() {
+  let rects = "";
+  for (let r = 0; r < 16; r++) {
+    let q = 0;
+    while (q < 16) {
+      const ch = LOGO_ART[r][q];
+      if (!LOGO_PALETTE[ch]) { q++; continue; }
+      let e = q;
+      while (e + 1 < 16 && LOGO_ART[r][e + 1] === ch) e++;
+      const c = LOGO_PALETTE[ch];
+      rects += '<rect x="' + q + '" y="' + r + '" width="' + (e - q + 1) + '" height="1" fill="rgb(' + c.join(",") + ')"/>';
+      q = e + 1;
+    }
+  }
+  return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges">' +
+    '<rect width="16" height="16" rx="3" fill="#0f1411"/>' + rects +
+    '<circle cx="12" cy="12" r="2.8" fill="#0f1411"/><circle cx="12" cy="12" r="2.1" fill="#4aedd9"/><circle cx="12" cy="12" r="0.9" fill="#ecfdf5"/></svg>';
+}
+
+
+// ---- مسیرهای استاتیک (lazy؛ یک‌بار ساخته و در حافظه نگه داشته می‌شود)
+let _assets = null;
+function getAssets() {
+  if (_assets) return _assets;
+  _assets = {};
+  try {
+    const manifest = {
+      name: "CraftStatus", short_name: "CraftStatus",
+      description: "Minecraft Java & Bedrock server status",
+      start_url: "/", display: "standalone", lang: "fa", dir: "rtl",
+      background_color: "#0f0f0f", theme_color: "#0f0f0f",
+      icons: [
+        { src: "/icon-192.png", sizes: "192x192", type: "image/png", purpose: "any" },
+        { src: "/icon.png",     sizes: "512x512", type: "image/png", purpose: "any" }
+      ]
+    };
+    _assets["/icon.svg"]             = { type: "image/svg+xml; charset=utf-8", body: Buffer.from(buildIconSvg()) };
+    _assets["/icon.png"]             = { type: "image/png", body: drawIcon(512, true).png() };
+    _assets["/icon-192.png"]         = { type: "image/png", body: drawIcon(192, true).png() };
+    _assets["/apple-touch-icon.png"] = { type: "image/png", body: drawIcon(180, false).png() };
+    _assets["/og.png"]               = { type: "image/png", body: buildOgPng() };
+    _assets["/manifest.webmanifest"] = { type: "application/manifest+json; charset=utf-8", body: Buffer.from(JSON.stringify(manifest)) };
+    _assets["/robots.txt"]           = { type: "text/plain; charset=utf-8", body: Buffer.from("User-agent: *\nAllow: /\nDisallow: /api/\nAllow: /api/badge\n") };
+  } catch (e) {
+    console.error("[brand] asset generation failed:", e && e.message ? e.message : e);
+  }
+  return _assets;
+}
+
+// آدرس مطلق سایت برای og:image (Host فقط در صورت معتبر بودن؛ صفحه no-store است پس کش مسموم نمی‌شود)
+function originFor(req) {
+  const host = String(req.headers.host || "");
+  if (!/^[a-z0-9.-]+(:\d{1,5})?$/i.test(host)) return "";
+  const xfp = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+  const proto = (xfp === "https" || xfp === "http") ? xfp : (req.socket && req.socket.encrypted ? "https" : "http");
+  return proto + "://" + host;
+}
+
+// =====================================================================
 // Landing page HTML
 // =====================================================================
 const LANDING_HTML = `<!DOCTYPE html>
@@ -1079,6 +1386,21 @@ const LANDING_HTML = `<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0f0f0f">
+<meta name="description" content="بررسی آنلاین‌بودن، پینگ و تعداد بازیکنان سرور ماینکرفت (Java و Bedrock)">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="CraftStatus">
+<meta property="og:title" content="CraftStatus — Minecraft Server Status">
+<meta property="og:description" content="Java + Bedrock — وضعیت، پینگ و بازیکنان سرور ماینکرفت">
+<meta property="og:image" content="__ORIGIN__/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="CraftStatus — Minecraft Server Status">
+<meta name="twitter:image" content="__ORIGIN__/og.png">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="icon" type="image/png" sizes="512x512" href="/icon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
 <title>CraftStatus — Minecraft Server Status</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -1140,10 +1462,9 @@ body{
 .wrap{max-width:720px;margin:0 auto}
 .hd{text-align:center;margin-bottom:20px}
 .hd .logo{
-  width:64px;height:64px;margin:0 auto 10px;
-  background:linear-gradient(135deg,#4ade80,#4aedd9);
-  border-radius:14px;display:flex;align-items:center;justify-content:center;
-  font-size:32px;box-shadow:0 8px 24px rgba(74,222,128,.25);
+  display:block;width:72px;height:72px;margin:0 auto 10px;
+  border-radius:16px;image-rendering:pixelated;
+  box-shadow:0 8px 24px rgba(74,222,128,.25);
 }
 .hd h1{font-size:22px;font-weight:700;letter-spacing:-.5px}
 .hd h1 span{color:var(--accent-2)}
@@ -1676,7 +1997,7 @@ select option{background:var(--card);color:var(--text)}
 .next-refresh.counting{color:var(--accent-2);border-color:var(--accent-2)}
 
 .live-indicator{
-  position:absolute;top:12px;right:12px;
+  position:absolute;top:12px;left:50%;transform:translateX(-50%);
   font-size:9px;color:var(--accent);font-weight:700;
   display:inline-flex;align-items:center;gap:4px;
   direction:ltr;padding:3px 7px;
@@ -1902,7 +2223,7 @@ pre{
 <div class="wrap">
 
 <header class="hd">
-  <div class="logo">⛏</div>
+  <img class="logo" src="/icon.svg" alt="CraftStatus" width="72" height="72">
   <h1>Craft<span>Status</span></h1>
   <p>وضعیت سرور ماینکرفت — Java + Bedrock</p>
 </header>
@@ -1982,6 +2303,10 @@ pre{
     <div class="doc-head"><span class="doc-name">DNS / SRV</span><span class="doc-method">GET</span></div>
     <div class="doc-url">/api/dns?host=play.example.com</div>
   </div>
+  <div class="doc" data-copy="/api/badge?host=play.hypixel.net">
+    <div class="doc-head"><span class="doc-name">Badge (SVG)</span><span class="doc-method">GET</span></div>
+    <div class="doc-url">/api/badge?host=play.hypixel.net</div>
+  </div>
   <div class="doc" data-copy="/api/metrics">
     <div class="doc-head"><span class="doc-name">Metrics</span><span class="doc-method">GET</span></div>
     <div class="doc-url">/api/metrics</div>
@@ -1992,7 +2317,7 @@ pre{
   </div>
 </div>
 
-<footer class="ft">CraftStatus v3.8.1 — Zero-Dependency</footer>
+<footer class="ft">CraftStatus v${VERSION} — Zero-Dependency</footer>
 </div>
 
 <div class="toast" id="toast"></div>
@@ -2177,8 +2502,12 @@ function applyTheme(theme){
   if(meta) meta.setAttribute("content", theme === "light" ? "#eef1f5" : "#0f0f0f");
 }
 (function initTheme(){
-  var saved = "dark";
-  try { saved = localStorage.getItem(THEME_KEY) || "dark"; } catch(_){}
+  var saved = null;
+  try { saved = localStorage.getItem(THEME_KEY); } catch(_){}
+  if(saved !== "light" && saved !== "dark"){
+    saved = "dark";
+    try { if(window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) saved = "light"; } catch(_){}
+  }
   applyTheme(saved);
 })();
 
@@ -2272,7 +2601,7 @@ function renderSparkline(host, port, edition, currentPing, flash){
       '<button class="spark-btn" data-spark="window" title="تعداد نمونه">' + p.window + '</button>' +
     '</div>';
 
-  if(!arr.length && currentPing == null){
+  if(!arr.length){
     return '<div class="'+wrapCls+'"'+wrapAttrs+'>' +
       '<div class="spark-head">' +
         '<span class="spark-title">📈 PING HISTORY</span>' +
@@ -2290,6 +2619,7 @@ function renderSparkline(host, port, edition, currentPing, flash){
   var avg = values.reduce(function(a,b){ return a+b; }, 0) / values.length;
   var last = values[values.length - 1];
 
+  var realMax = max;   // مقدار واقعی برای نمایش؛ max فقط برای مقیاس محور تغییر می‌کند
   if(max === min){ max = min + 10; }
   var pad = (max - min) * 0.25 || 5;
   var lo = Math.max(0, min - pad);
@@ -2410,7 +2740,7 @@ function renderSparkline(host, port, edition, currentPing, flash){
     '<div class="spark-stats">' +
       '<span class="spark-stat good"><span class="k">min</span><span class="v">'+min+'ms</span></span>' +
       '<span class="spark-stat avg"><span class="k">avg</span><span class="v">'+Math.round(avg)+'ms</span></span>' +
-      '<span class="spark-stat warn"><span class="k">max</span><span class="v">'+max+'ms</span></span>' +
+      '<span class="spark-stat warn"><span class="k">max</span><span class="v">'+realMax+'ms</span></span>' +
       '<span class="spark-stat"><span class="k">now</span><span class="v" style="color:'+curColor+'">'+last+'ms</span></span>' +
       '<span class="spark-stat"><span class="k">n</span><span class="v">'+arr.length+'</span></span>' +
     '</div>';
@@ -2799,7 +3129,8 @@ function render(data){
     var portKey = data.queried_port || data.port;
     var edKey   = data.edition || "java";
     var hadPings = getPings(hostKey, portKey, edKey).length > 0;
-    if(!data.cached) pushPing(hostKey, portKey, edKey, data.ping);
+    // پاسخ کش‌شده، پینگ قدیمی را تکرار می‌کند؛ فقط وقتی ثبتش کن که تاریخچه‌ی این سرور هنوز خالی است
+    if(!data.cached || !getPings(hostKey, portKey, edKey, PING_MAX).length) pushPing(hostKey, portKey, edKey, data.ping);
     var shouldFlash = hadPings || liveEnabled;
     var sparklineBlock = renderSparkline(hostKey, portKey, edKey, data.ping, shouldFlash);
 
@@ -2900,6 +3231,9 @@ function showError(msg){
     '</div></div>';
 }
 
+var checkSeq = 0;
+var checkAbort = null;
+
 async function check(force){
   var host = $("host").value.trim();
   var port = $("port").value.trim();
@@ -2922,11 +3256,21 @@ async function check(force){
   if(port) params.set("port", port);
   if(force) params.set("refresh", "1");
 
+  // درخواست قبلی که هنوز در راه است لغو می‌شود تا پاسخ کهنه روی جدید ننشیند
+  var mySeq = ++checkSeq;
+  if(checkAbort){ try { checkAbort.abort(); } catch(_){} }
+  checkAbort = (typeof AbortController !== "undefined") ? new AbortController() : null;
+
   try {
-    var r = await fetch("/api/status?" + params.toString());
-    var data = await r.json();
-    if(!r.ok && data && data.error){
-      showError(data.error + (data.detail ? " — " + data.detail : ""));
+    var r = await fetch("/api/status?" + params.toString(), checkAbort ? { signal: checkAbort.signal } : undefined);
+    var data = null;
+    try { data = await r.json(); } catch(_){}
+    if(mySeq !== checkSeq) return;
+    if(data === null){
+      showError("پاسخ نامعتبر از سرور (HTTP " + r.status + ")");
+    } else if(!r.ok && data && data.error){
+      showError(data.error + (data.detail ? " — " + data.detail : "") +
+        (r.status === 429 && data.retry_after ? " (" + data.retry_after + "s)" : ""));
     } else {
       render(data);
       if(data.online) pushRecent(host, port, ed, data.edition || ed);
@@ -2939,13 +3283,16 @@ async function check(force){
       history.replaceState(null, "", "?" + up.toString());
     } catch(_){}
   } catch(e){
+    if(e && e.name === "AbortError") return;
     showError(e.message || "خطای شبکه");
   } finally {
-    btn.classList.remove("loading");
-    btn.classList.remove("live-pulse");
-    btn.querySelector("span:last-child").textContent = "بررسی سرور";
-    refreshInFlight = false;
-    if(liveEnabled) startCountdown();
+    if(mySeq === checkSeq){
+      btn.classList.remove("loading");
+      btn.classList.remove("live-pulse");
+      btn.querySelector("span:last-child").textContent = "بررسی سرور";
+      refreshInFlight = false;
+      if(liveEnabled) startCountdown();
+    }
   }
 }
 
@@ -3221,6 +3568,87 @@ async function handleStatus(req, res, url, forcedEdition) {
 }
 
 // =====================================================================
+// /api/badge  — SVG badge (برای README، دیسکورد، سایت)
+// =====================================================================
+function xmlEscape(v) {
+  return String(v).replace(/[<>&"']/g, c =>
+    ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function renderBadge(label, message, color) {
+  const lw = Math.round(label.length * 6.4 + 14);
+  const mw = Math.round(message.length * 6.4 + 14);
+  const w = lw + mw;
+  const L = xmlEscape(label), M = xmlEscape(message);
+  return '<svg xmlns="http://www.w3.org/2000/svg" width="' + w + '" height="20" role="img" aria-label="' + L + ': ' + M + '">' +
+    '<title>' + L + ': ' + M + '</title>' +
+    '<clipPath id="r"><rect width="' + w + '" height="20" rx="3"/></clipPath>' +
+    '<g clip-path="url(#r)"><rect width="' + lw + '" height="20" fill="#555"/>' +
+    '<rect x="' + lw + '" width="' + mw + '" height="20" fill="' + color + '"/></g>' +
+    '<g fill="#fff" text-anchor="middle" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11">' +
+    '<text x="' + (lw / 2) + '" y="14">' + L + '</text>' +
+    '<text x="' + (lw + mw / 2) + '" y="14">' + M + '</text></g></svg>';
+}
+
+function badgeFromResult(result) {
+  if (result && result.online) {
+    const p = result.players || {};
+    const msg = (p.max != null) ? (p.online || 0) + "/" + p.max : "online";
+    return { message: msg, color: "#2ea44f" };
+  }
+  return { message: "offline", color: "#d73a49" };
+}
+
+async function handleBadge(req, res, url) {
+  metrics.totalRequests++;
+  const q = url.searchParams;
+  const send = (label, message, color, maxAge) => {
+    const svg = renderBadge(label, message, color);
+    res.writeHead(200, Object.assign({
+      "Content-Type": "image/svg+xml; charset=utf-8",
+      "Content-Length": Buffer.byteLength(svg),
+      "Cache-Control": "public, max-age=" + maxAge,
+      "X-Content-Type-Options": "nosniff"
+    }, corsHeaders()));
+    res.end(svg);
+  };
+
+  const hc = validateHost(q.get("host"));
+  if (!hc.ok) return send("minecraft", "invalid host", "#9ca3af", 60);
+  const hp = splitHostPort(hc.value);
+  const hc2 = validateHost(hp.host);
+  if (!hc2.ok) return send("minecraft", "invalid host", "#9ca3af", 60);
+  const host = hc2.value;
+
+  const edRaw = String(q.get("edition") || "auto").toLowerCase();
+  const edition = ["java", "bedrock", "auto"].includes(edRaw) ? edRaw : "auto";
+  const pc = validatePort(q.get("port") || hp.port);
+  if (!pc.ok) return send("minecraft", "invalid port", "#9ca3af", 60);
+  const port = pc.value;
+  if (isPrivateHost(host)) return send("minecraft", "blocked", "#9ca3af", 60);
+
+  const label = (q.get("label") || host).replace(/[^\p{L}\p{N} ._:@-]/gu, "").slice(0, 32) || host;
+  const key = makeCacheKey(host, port, edition, null);
+  let result = cacheGet(key);
+  if (result) metrics.cacheHits++;
+  else {
+    metrics.cacheMisses++;
+    try {
+      const timeout = clampTimeout(q.get("timeout"));
+      result = edition === "java"    ? await checkJava(host, port, timeout)
+             : edition === "bedrock" ? await checkBedrock(host, port, timeout)
+             :                         await autoDetect(host, port, timeout, null);
+      if (result) cacheSet(key, result);
+    } catch (_) {
+      metrics.errors++;
+      return send(label, "error", "#9ca3af", 30);
+    }
+  }
+  const b = badgeFromResult(result);
+  send(label, b.message, b.color, Math.max(15, Math.round(CACHE_TTL / 1000)));
+}
+
+// =====================================================================
 // /api/status/batch
 // =====================================================================
 async function handleBatch(req, res, url) {
@@ -3366,6 +3794,8 @@ function handleMetrics(req, res) {
     cache: {
       size: cache.size,
       max: CACHE_MAX,
+      bytes: cacheBytes,
+      max_bytes: CACHE_MAX_BYTES,
       ttl_ms: CACHE_TTL,
       hits: metrics.cacheHits,
       misses: metrics.cacheMisses,
@@ -3391,12 +3821,37 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "OPTIONS") return sendPreflight(res);
     if (rejectIfBodyTooLarge(req, res)) return;
 
+    // مرورگرها خودکار /favicon.ico می‌خواهند؛ بی‌صدا ۲۰۴ (آیکون اصلی inline در صفحه است)
+    if (req.url === "/favicon.ico") {
+      res.writeHead(204, { "Cache-Control": "public, max-age=86400" });
+      return res.end();
+    }
+
+    // لوگو/آیکون/تصویر اشتراک‌گذاری/manifest/robots: ارزان و بدون rate-limit
+    if (req.method === "GET" || req.method === "HEAD") {
+      const assetPath = String(req.url).split("?")[0];
+      const asset = getAssets()[assetPath];
+      if (asset) {
+        res.writeHead(200, {
+          "Content-Type": asset.type,
+          "Content-Length": asset.body.length,
+          "Cache-Control": "public, max-age=86400",
+          "X-Content-Type-Options": "nosniff"
+        });
+        return res.end(req.method === "HEAD" ? undefined : asset.body);
+      }
+    }
+
     const ip = getClientIp(req);
     const rl = rateLimit(ip);
     if (!rl.allowed) {
       metrics.rateLimited++;
       res.setHeader("Retry-After", String(rl.retryAfter));
-      return sendJson(res, 429, { success: false, error: "Too many requests. Try again later." });
+      return sendJson(res, 429, {
+        success: false,
+        error: "Too many requests. Try again later.",
+        retry_after: rl.retryAfter
+      });
     }
 
     const isHead = req.method === "HEAD";
@@ -3412,7 +3867,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 405, { success: false, error: "Method not allowed" });
     }
 
-    if (path === "/" || path === "/index.html") return sendHtml(res, LANDING_HTML);
+    if (path === "/" || path === "/index.html") return sendHtml(res, LANDING_HTML.replace(/__ORIGIN__/g, originFor(req)));
 
     if (path === "/api/health") {
       return sendJson(res, 200, {
@@ -3428,6 +3883,7 @@ const server = http.createServer(async (req, res) => {
 
     if (path === "/api/metrics")          return handleMetrics(req, res);
     if (path === "/api/dns")              return handleDns(req, res, url);
+    if (path === "/api/badge")            return handleBadge(req, res, url);
     if (path === "/api/status/batch")     return handleBatch(req, res, url);
     if (path === "/api/status")           return handleStatus(req, res, url, null);
     if (path === "/api/status/java")      return handleStatus(req, res, url, "java");
@@ -3477,6 +3933,7 @@ server.listen(PORT, BIND, () => {
   console.log("  Live: 1s → 3600s custom · countdown · pulse");
   console.log("  Theme: dark · light (full override)");
   console.log("==============================================");
+  console.log("  DNS    : " + DNS_MODE);
   console.log("  Local  : http://127.0.0.1:" + PORT);
   console.log("  Status : http://127.0.0.1:" + PORT + "/api/status?host=...&edition=auto");
   console.log("  Both   : http://127.0.0.1:" + PORT + "/api/status?host=...&edition=both");
