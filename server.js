@@ -1,6 +1,9 @@
 /**
- * CraftStatus — Zero-Dependency Minecraft Status API  v3.8.2
+ * CraftStatus — Zero-Dependency Minecraft Status API  v3.10.0
  * ------------------------------------------------------------------
+ * Changelog v3.10.0:
+ *  - NEW: تب «مستندات API» در صفحه‌ی اصلی (پارامترها، نمونه پاسخ، خطاها، نمونه کد، دکمه‌ی امتحان)
+ *  - صفحه دو تب دارد: بررسی سرور / مستندات (لینک مستقیم: /#api)
  * Changelog v3.9.1:
  *  - NEW: لوگوی اختصاصی (بلوک پیکسلی) — /icon.svg /icon.png /icon-192.png /apple-touch-icon.png
  *  - NEW: تصویر اشتراک‌گذاری /og.png (پیش‌نمایش لینک در تلگرام/دیسکورد/توییتر) + متاتگ‌های OG
@@ -50,7 +53,7 @@ const dns   = require("dns").promises;
 // =====================================================================
 // Version + Config
 // =====================================================================
-const VERSION = "3.9.1";
+const VERSION = "3.10.0";
 
 const PORT         = Number.isFinite(Number(process.env.PORT)) ? Number(process.env.PORT) : 3000;
 const BIND         = process.env.BIND || "0.0.0.0";
@@ -2214,6 +2217,49 @@ pre{
   .spark-stat{padding:1px 5px}
   .spark-stat .k{display:none}
 }
+.tabs{display:flex;gap:6px;margin:0 0 14px;padding:4px;background:var(--card);border:1px solid var(--border);border-radius:10px}
+.tab{flex:1;font-family:inherit;font-size:13px;font-weight:700;padding:10px 8px;border:0;border-radius:7px;background:transparent;color:var(--muted);cursor:pointer;transition:background .2s,color .2s}
+.tab:hover{color:var(--text)}
+.tab.on{background:var(--accent);color:#0a1a0a}
+:root[data-theme="light"] .tab.on{color:#fff}
+.tabpanel[hidden]{display:none}
+.api h2{font-size:15px;font-weight:700;color:var(--accent);margin-bottom:10px}
+.api h3{font-size:12px;font-weight:700;color:var(--text);margin:16px 0 8px}
+.api p,.api li{font-size:12.5px;line-height:1.9;color:var(--muted)}
+.api p{margin:6px 0}
+.api ul{margin:6px 0;padding:0 18px 0 0}
+.api b{color:var(--text)}
+.api .intro{font-size:13px}
+.api code.i{direction:ltr;unicode-bidi:isolate;display:inline-block;font-family:'VT323',monospace;font-size:14px;padding:0 6px;border-radius:4px;background:var(--card-2);border:1px solid var(--border);color:var(--accent-2)}
+.endpoint{direction:ltr;display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0;padding:10px 12px;background:var(--card-2);border:1px solid var(--border);border-radius:8px;font-family:'VT323',monospace;font-size:16px;color:var(--text);word-break:break-all}
+.endpoint i{font-style:normal;color:var(--accent-2)}
+.endpoint .m{background:var(--accent);color:#0a1a0a;font-weight:700;font-size:12px;padding:2px 8px;border-radius:5px}
+:root[data-theme="light"] .endpoint .m{color:#fff}
+.toc{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+.toc button{font-family:inherit;font-size:11px;font-weight:700;padding:6px 10px;border-radius:999px;border:1px solid var(--border);background:var(--card-2);color:var(--text);cursor:pointer}
+.toc button:hover{border-color:var(--accent);color:var(--accent)}
+.ptable{border:1px solid var(--border);border-radius:8px;overflow:hidden;margin:8px 0}
+.prow{display:flex;gap:12px;padding:9px 12px;font-size:12.5px;line-height:1.8;color:var(--muted);border-top:1px solid var(--border)}
+.prow:first-child{border-top:0}
+.prow>.n{flex:0 0 120px;direction:ltr;text-align:left;font-family:'VT323',monospace;font-size:15px;color:var(--text);word-break:break-word}
+.prow>.n em{display:block;font-family:inherit;font-style:normal;font-size:10px;font-weight:700;color:var(--danger)}
+.prow>.n em.opt{color:var(--muted-2)}
+.prow>div:last-child{flex:1;min-width:0}
+.codeblk{position:relative;margin:8px 0}
+.codeblk pre{direction:ltr;text-align:left;margin:0;padding:30px 12px 12px 12px;background:#0b0b0b;color:#d4d4d4;border:1px solid var(--border);border-radius:8px;overflow-x:auto;font-family:'VT323',monospace;font-size:14.5px;line-height:1.5;white-space:pre}
+:root[data-theme="light"] .codeblk pre{background:#f1f5f9;color:#1e293b}
+.codeblk .cc{position:absolute;top:6px;right:6px;z-index:1;font-family:inherit;font-size:10px;font-weight:700;padding:3px 8px;border-radius:5px;border:1px solid var(--border);background:var(--card);color:var(--muted);cursor:pointer}
+.codeblk .cc:hover{color:var(--accent);border-color:var(--accent)}
+.note{margin:8px 0;padding:10px 12px;border-radius:8px;font-size:12.5px;line-height:1.8;background:rgba(74,237,217,.08);border:1px solid rgba(74,237,217,.25);color:var(--text)}
+.note.warn{background:rgba(251,191,36,.08);border-color:rgba(251,191,36,.3)}
+.try{font-family:inherit;font-size:12px;font-weight:700;padding:7px 12px;margin:6px 0;border-radius:7px;border:1px solid var(--accent);background:transparent;color:var(--accent);cursor:pointer}
+.try:hover{background:var(--accent);color:#0a1a0a}
+:root[data-theme="light"] .try:hover{color:#fff}
+.tryout{margin:6px 0}
+.tryout .codeblk pre{max-height:320px;overflow:auto}
+.tryout img{max-width:100%;display:block;margin:6px 0}
+.docs-sub{font-size:12px;color:var(--muted);margin:14px 0 8px}
+@media(max-width:520px){.prow{flex-direction:column;gap:2px}.prow>.n{flex-basis:auto}}
 </style>
 </head>
 <body>
@@ -2228,6 +2274,12 @@ pre{
   <p>وضعیت سرور ماینکرفت — Java + Bedrock</p>
 </header>
 
+<nav class="tabs" role="tablist">
+  <button class="tab on" data-tab="check" role="tab" aria-selected="true">🔍 بررسی سرور</button>
+  <button class="tab" data-tab="api" role="tab" aria-selected="false">📘 مستندات API</button>
+</nav>
+
+<section id="tab-check" class="tabpanel">
 <main class="card">
   <div class="row">
     <div class="full">
@@ -2284,38 +2336,250 @@ pre{
 </main>
 
 <section id="out"></section>
+</section>
+
+<section id="tab-api" class="tabpanel api" hidden>
 
 <div class="card">
-  <div class="docs-ttl">◆ API Endpoints</div>
-  <div class="doc" data-copy="/api/status?host=play.hypixel.net&edition=auto">
-    <div class="doc-head"><span class="doc-name">Auto-detect با SRV</span><span class="doc-method">GET</span></div>
-    <div class="doc-url">/api/status?host=play.hypixel.net&edition=auto</div>
-  </div>
-  <div class="doc" data-copy="/api/status?host=play.example.com&edition=both">
-    <div class="doc-head"><span class="doc-name">Both (Java + Bedrock)</span><span class="doc-method">GET</span></div>
-    <div class="doc-url">/api/status?host=...&edition=both</div>
-  </div>
-  <div class="doc" data-copy="/api/status/batch?hosts=play.hypixel.net,play.cubecraft.net">
-    <div class="doc-head"><span class="doc-name">Batch (max 10)</span><span class="doc-method">GET</span></div>
-    <div class="doc-url">/api/status/batch?hosts=...</div>
-  </div>
-  <div class="doc" data-copy="/api/dns?host=play.example.com">
-    <div class="doc-head"><span class="doc-name">DNS / SRV</span><span class="doc-method">GET</span></div>
-    <div class="doc-url">/api/dns?host=play.example.com</div>
-  </div>
-  <div class="doc" data-copy="/api/badge?host=play.hypixel.net">
-    <div class="doc-head"><span class="doc-name">Badge (SVG)</span><span class="doc-method">GET</span></div>
-    <div class="doc-url">/api/badge?host=play.hypixel.net</div>
-  </div>
-  <div class="doc" data-copy="/api/metrics">
-    <div class="doc-head"><span class="doc-name">Metrics</span><span class="doc-method">GET</span></div>
-    <div class="doc-url">/api/metrics</div>
-  </div>
-  <div class="doc" data-copy="/api/health">
-    <div class="doc-head"><span class="doc-name">Health</span><span class="doc-method">GET</span></div>
-    <div class="doc-url">/api/health</div>
+  <h2>📘 مستندات CraftStatus API</h2>
+  <p class="intro">
+    یک API ساده‌ی <b>فقط-خواندنی (GET)</b> برای گرفتن وضعیت سرورهای ماینکرفت <b>Java</b> و <b>Bedrock</b>.
+    پاسخ‌ها <b>JSON</b> هستند (به‌جز badge که SVG است)، <b>کلید API لازم نیست</b> و
+    CORS به‌صورت پیش‌فرض برای همه‌ی دامنه‌ها باز است، پس از مرورگر هم مستقیم قابل استفاده است.
+  </p>
+  <div class="endpoint"><span class="m">BASE</span><span class="baseurl">https://YOUR-SITE</span></div>
+  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>curl "https://YOUR-SITE/api/status?host=play.hypixel.net"</pre></div>
+  <div class="toc">
+    <button data-goto="s-status">status</button>
+    <button data-goto="s-batch">batch</button>
+    <button data-goto="s-dns">dns</button>
+    <button data-goto="s-badge">badge</button>
+    <button data-goto="s-health">health / metrics</button>
+    <button data-goto="s-errors">خطاها</button>
+    <button data-goto="s-limits">محدودیت‌ها</button>
+    <button data-goto="s-examples">نمونه کد</button>
+    <button data-goto="s-self">نصب شخصی</button>
   </div>
 </div>
+
+<div class="card" id="s-status">
+  <h2>◆ وضعیت سرور</h2>
+  <div class="endpoint"><span class="m">GET</span>/api/status?host=<i>HOST</i></div>
+  <p>مسیرهای میان‌بر: <code class="i">/api/status/java</code> <code class="i">/api/status/bedrock</code> (نسخه را از پیش تعیین می‌کنند).</p>
+
+  <h3>پارامترها</h3>
+  <div class="ptable">
+    <div class="prow"><div class="n">host<em>اجباری</em></div><div>آدرس سرور (دامنه یا IP). فرم‌های <code class="i">xcraft.ir:25565</code> و <code class="i">http://xcraft.ir/</code> هم پذیرفته می‌شوند.</div></div>
+    <div class="prow"><div class="n">port<em class="opt">اختیاری</em></div><div>۱ تا ۶۵۵۳۵. اگر ندهی پورت پیش‌فرض هر نسخه استفاده می‌شود: Java <code class="i">25565</code> و Bedrock <code class="i">19132</code>.</div></div>
+    <div class="prow"><div class="n">edition<em class="opt">اختیاری</em></div><div><code class="i">auto</code> (پیش‌فرض) · <code class="i">java</code> · <code class="i">bedrock</code> · <code class="i">both</code>. در حالت auto هر دو نسخه هم‌زمان چک می‌شوند و اولی که آنلاین باشد برمی‌گردد.</div></div>
+    <div class="prow"><div class="n">prefer<em class="opt">اختیاری</em></div><div>فقط برای auto: <code class="i">java</code> یا <code class="i">bedrock</code>. اگر <b>port</b> هم بدهی، فقط همان نسخه روی همان پورت چک می‌شود.</div></div>
+    <div class="prow"><div class="n">timeout<em class="opt">اختیاری</em></div><div>میلی‌ثانیه؛ بین ۱۰۰۰ تا ۱۰۰۰۰ (پیش‌فرض ۵۰۰۰).</div></div>
+    <div class="prow"><div class="n">refresh<em class="opt">اختیاری</em></div><div><code class="i">refresh=1</code> کش را دور می‌زند و چک تازه انجام می‌دهد.</div></div>
+  </div>
+  <button class="try" data-try="/api/status?host=play.hypixel.net&amp;edition=auto">▶ امتحان کن</button>
+  <div class="tryout"></div>
+
+  <h3>نمونه پاسخ — Java (آنلاین)</h3>
+  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>{
+  "success": true,
+  "online": true,
+  "edition": "java",
+  "host": "play.example.com",
+  "port": 25565,
+  "queried_host": "play.example.com",
+  "queried_port": null,
+  "srv": null,
+  "version": { "name": "Paper 1.21.4", "protocol": 769 },
+  "software": "Paper",
+  "motd": "Welcome to Example!",
+  "motd_raw": "§aWelcome to §lExample!",
+  "players": {
+    "online": 42,
+    "max": 100,
+    "sample": [{ "name": "Steve", "id": "069a79f4-..." }]
+  },
+  "ping": 48,
+  "latency": 48,
+  "favicon": "data:image/png;base64,...",
+  "checked_at": "2026-12-09T10:00:00.000Z"
+}</pre></div>
+  <ul>
+    <li><b>motd</b> متن ساده است و <b>motd_raw</b> همراه با کدهای رنگ ماینکرفت (<code class="i">§a</code> و …).</li>
+    <li><b>srv</b>: اگر دامنه رکورد <code class="i">_minecraft._tcp</code> داشته باشد، مقصد واقعی (target / port / priority / weight) اینجا می‌آید و <b>port</b> همان پورت SRV است.</li>
+    <li><b>ping</b> و <b>latency</b> هر دو میلی‌ثانیه‌اند.</li>
+    <li>پاسخ کش‌شده فیلد <code class="i">"cached": true</code> دارد. هدر <code class="i">X-Cache</code> مقدار <code class="i">HIT</code> · <code class="i">MISS</code> · <code class="i">BYPASS</code> می‌گیرد.</li>
+  </ul>
+
+  <h3>Bedrock</h3>
+  <p>مثل Java، ولی <b>version</b> یک رشته است و فیلدهای <b>protocol</b>، <b>gameType</b> و <b>serverId</b> دارد. <b>players.sample</b> و <b>favicon</b> همیشه <code class="i">null</code> هستند.</p>
+
+  <h3>سرور آفلاین</h3>
+  <div class="note warn">آفلاین بودن سرور خطای HTTP نیست: وضعیت <code class="i">200</code> با <code class="i">"online": false</code> برمی‌گردد. <b>success</b> یعنی «درخواست درست پردازش شد».</div>
+  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>{
+  "success": true,
+  "online": false,
+  "edition": "java",
+  "host": "play.example.com",
+  "port": 25565,
+  "ping": null,
+  "error": "CONNECTION_FAILED",
+  "checked_at": "2026-12-09T10:00:00.000Z"
+}</pre></div>
+
+  <h3>حالت‌های auto و both</h3>
+  <ul>
+    <li><b>auto</b>: همان ساختار Java یا Bedrock را برمی‌گرداند، به‌علاوه‌ی آرایه‌ی <b>attempts</b> (هر عضو: <code class="i">edition · online · error · ping</code>). اگر هیچ‌کدام آنلاین نباشد: <code class="i">edition: "auto"</code> و <b>error</b> برابر خطای نسخه‌ی اول (یا <code class="i">NO_EDITION_ONLINE</code>).</li>
+    <li><b>both</b>: ساختار <code class="i">{ edition: "both", java: {…}, bedrock: {…} }</code> به‌همراه نتیجه‌ی کلی.</li>
+  </ul>
+</div>
+
+<div class="card" id="s-batch">
+  <h2>◆ چک گروهی (Batch)</h2>
+  <div class="endpoint"><span class="m">GET</span>/api/status/batch?hosts=<i>a,b,c</i></div>
+  <div class="ptable">
+    <div class="prow"><div class="n">hosts<em>اجباری</em></div><div>فهرست با کاما، <b>حداکثر ۱۰ مورد</b>. هر مورد می‌تواند <code class="i">host:port</code> باشد.</div></div>
+    <div class="prow"><div class="n">edition<em class="opt">اختیاری</em></div><div><code class="i">auto</code> (پیش‌فرض) · <code class="i">java</code> · <code class="i">bedrock</code> · <code class="i">both</code></div></div>
+    <div class="prow"><div class="n">timeout<em class="opt">اختیاری</em></div><div>مثل <code class="i">/api/status</code></div></div>
+  </div>
+  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>{
+  "success": true,
+  "count": 2,
+  "edition": "auto",
+  "results": [ { …مثل /api/status… }, { … } ]
+}</pre></div>
+  <p>اگر یکی از موارد نامعتبر باشد، فقط همان عضو <code class="i">{ success: false, host, error }</code> می‌شود و بقیه عادی برمی‌گردند.</p>
+  <button class="try" data-try="/api/status/batch?hosts=play.hypixel.net,play.cubecraft.net">▶ امتحان کن</button>
+  <div class="tryout"></div>
+</div>
+
+<div class="card" id="s-dns">
+  <h2>◆ DNS / SRV</h2>
+  <div class="endpoint"><span class="m">GET</span>/api/dns?host=<i>HOST</i></div>
+  <p>رکورد <code class="i">_minecraft._tcp</code> و آدرس‌های A / AAAA دامنه را نشان می‌دهد؛ برای عیب‌یابی وقتی سرور پشت SRV است.</p>
+  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>{
+  "success": true,
+  "host": "play.example.com",
+  "srv": [{ "priority": 0, "weight": 5, "port": 25570, "target": "mc1.example.com" }],
+  "a": [],
+  "aaaa": [],
+  "errors": { "a": "ENODATA", "aaaa": "ENODATA" },
+  "srv_target_a": ["203.0.113.10"],
+  "best_srv": { "priority": 0, "weight": 5, "port": 25570, "target": "mc1.example.com" }
+}</pre></div>
+  <p>اگر رکورد SRV وجود نداشته باشد <b>srv</b> برابر <code class="i">[]</code> یا <code class="i">null</code> است و علت در <b>errors</b> می‌آید.</p>
+  <button class="try" data-try="/api/dns?host=play.hypixel.net">▶ امتحان کن</button>
+  <div class="tryout"></div>
+</div>
+
+<div class="card" id="s-badge">
+  <h2>◆ Badge (تصویر SVG)</h2>
+  <div class="endpoint"><span class="m">GET</span>/api/badge?host=<i>HOST</i></div>
+  <p>یک نشان کوچک با وضعیت و تعداد بازیکنان؛ برای README، دیسکورد، تالار گفتگو یا سایت.</p>
+  <div class="ptable">
+    <div class="prow"><div class="n">host<em>اجباری</em></div><div>آدرس سرور</div></div>
+    <div class="prow"><div class="n">port · edition · timeout<em class="opt">اختیاری</em></div><div>مثل <code class="i">/api/status</code> (edition فقط <code class="i">auto</code> · <code class="i">java</code> · <code class="i">bedrock</code>)</div></div>
+    <div class="prow"><div class="n">label<em class="opt">اختیاری</em></div><div>متن سمت چپ نشان (حداکثر ۳۲ حرف؛ حروف، عدد، فاصله و <code class="i">. _ : @ -</code>). پیش‌فرض: خود آدرس.</div></div>
+  </div>
+  <ul>
+    <li>🟢 سبز: آنلاین، مثلاً <code class="i">52/1000</code> · 🔴 قرمز: <code class="i">offline</code> · ⚪ خاکستری: <code class="i">invalid host</code> / <code class="i">invalid port</code> / <code class="i">blocked</code> (آدرس داخلی).</li>
+    <li>مرورگرها تصویر را کوتاه‌مدت کش می‌کنند (هم‌اندازه‌ی TTL کش سرور).</li>
+  </ul>
+  <h3>نمونه استفاده</h3>
+  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>Markdown:
+![Server](https://YOUR-SITE/api/badge?host=play.example.com&amp;label=My%20Server)
+
+HTML:
+&lt;img src="https://YOUR-SITE/api/badge?host=play.example.com" alt="status"&gt;
+
+BBCode:
+[img]https://YOUR-SITE/api/badge?host=play.example.com[/img]</pre></div>
+  <button class="try" data-try="/api/badge?host=play.hypixel.net">▶ نمایش نمونه</button>
+  <div class="tryout"></div>
+</div>
+
+<div class="card" id="s-health">
+  <h2>◆ Health و Metrics</h2>
+  <div class="endpoint"><span class="m">GET</span>/api/health</div>
+  <p>برای مانیتورینگ (مثل UptimeRobot)؛ متد <code class="i">HEAD</code> هم برای <code class="i">/</code> و <code class="i">/api/health</code> پذیرفته می‌شود.</p>
+  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>{ "success": true, "status": "ok", "uptime": 3600, "timestamp": "…",
+  "version": "3.10.0", "cache_size": 12, "srv_cache_size": 3, "cache_ttl_ms": 15000 }</pre></div>
+  <button class="try" data-try="/api/health">▶ امتحان کن</button>
+  <div class="tryout"></div>
+  <div class="endpoint"><span class="m">GET</span>/api/metrics</div>
+  <p>آمار درخواست‌ها (کل، status، batch، dns، rate-limit شده)، تفکیک بر اساس edition، وضعیت کش و rate limiter.</p>
+</div>
+
+<div class="card" id="s-errors">
+  <h2>◆ خطاها</h2>
+  <h3>کدهای HTTP</h3>
+  <div class="ptable">
+    <div class="prow"><div class="n">400</div><div>ورودی نامعتبر (host، port، edition، hosts) یا آدرس داخلی (<code class="i">code: "PRIVATE_ADDRESS"</code>). بدنه: <code class="i">{ success: false, error: "…" }</code></div></div>
+    <div class="prow"><div class="n">404</div><div>مسیر وجود ندارد.</div></div>
+    <div class="prow"><div class="n">405</div><div>فقط GET (و HEAD برای <code class="i">/</code> و health) مجاز است.</div></div>
+    <div class="prow"><div class="n">429</div><div>درخواست زیاد. هدر <code class="i">Retry-After</code> و فیلد <code class="i">retry_after</code> (ثانیه) را ببین.</div></div>
+    <div class="prow"><div class="n">500</div><div>خطای داخلی (نادر).</div></div>
+  </div>
+  <h3>مقادیر فیلد <code class="i">error</code> در پاسخ آفلاین</h3>
+  <div class="ptable">
+    <div class="prow"><div class="n">DNS_LOOKUP_FAILED</div><div>دامنه resolve نشد.</div></div>
+    <div class="prow"><div class="n">DNS_TIMEOUT</div><div>پاسخ DNS به‌موقع نرسید.</div></div>
+    <div class="prow"><div class="n">PRIVATE_ADDRESS</div><div>آدرس به شبکه‌ی داخلی/رزرو اشاره می‌کند و به‌دلیل امنیتی بلاک شده.</div></div>
+    <div class="prow"><div class="n">CONNECTION_FAILED</div><div>اتصال برقرار نشد (سرور خاموش یا پورت بسته).</div></div>
+    <div class="prow"><div class="n">CONNECTION_CLOSED</div><div>سرور اتصال را بدون پاسخ کامل بست.</div></div>
+    <div class="prow"><div class="n">TIMEOUT</div><div>سرور در مهلت <b>timeout</b> پاسخ نداد.</div></div>
+    <div class="prow"><div class="n">INVALID_JSON · BAD_STATUS</div><div>پاسخ Java قابل‌فهم نبود.</div></div>
+    <div class="prow"><div class="n">RESPONSE_TOO_LARGE</div><div>پاسخ Java بزرگ‌تر از ۱ مگابایت.</div></div>
+    <div class="prow"><div class="n">SOCKET_ERROR · SEND_FAILED · PARSE_ERROR</div><div>خطای شبکه یا پاسخ نامعتبر در پروتکل Bedrock (UDP).</div></div>
+    <div class="prow"><div class="n">REQUEST_FAILED</div><div>ساخت درخواست ممکن نشد.</div></div>
+    <div class="prow"><div class="n">NO_EDITION_ONLINE</div><div>در حالت auto هیچ‌کدام از Java و Bedrock آنلاین نبودند.</div></div>
+    <div class="prow"><div class="n">CHECK_FAILED</div><div>خطای غیرمنتظره هنگام چک.</div></div>
+  </div>
+</div>
+
+<div class="card" id="s-limits">
+  <h2>◆ محدودیت‌ها و رفتار</h2>
+  <ul>
+    <li><b>Rate limit:</b> ۱۲۰ درخواست در دقیقه برای هر IP.</li>
+    <li><b>کش:</b> نتیجه‌ی هر سرور ۱۵ ثانیه نگه داشته می‌شود (در نصب شخصی با <code class="i">CACHE_TTL</code> قابل تغییر). برای چک تازه: <code class="i">refresh=1</code>.</li>
+    <li><b>Timeout:</b> ۱ تا ۱۰ ثانیه (پیش‌فرض ۵). <b>Batch:</b> حداکثر ۱۰ سرور.</li>
+    <li><b>SRV:</b> برای Java، رکورد <code class="i">_minecraft._tcp</code> خودکار بررسی می‌شود (نتیجه ۵ دقیقه کش می‌شود).</li>
+    <li><b>امنیت:</b> آدرس‌های داخلی (localhost، 127.x، 10.x، 192.168.x، 172.16–31.x، link-local، IPv6 داخلی و …) بلاک می‌شوند و آدرس بعد از resolve هم دوباره بررسی می‌شود.</li>
+  </ul>
+</div>
+
+<div class="card" id="s-examples">
+  <h2>◆ نمونه کد</h2>
+  <h3>JavaScript</h3>
+  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>const r = await fetch("https://YOUR-SITE/api/status?host=play.hypixel.net");
+const s = await r.json();
+if (s.online) console.log(s.players.online + "/" + s.players.max, s.ping + "ms");
+else console.log("offline:", s.error);</pre></div>
+  <h3>Python</h3>
+  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>import requests
+s = requests.get("https://YOUR-SITE/api/status",
+                 params={"host": "play.hypixel.net"}, timeout=15).json()
+print(s["players"]["online"] if s["online"] else s["error"])</pre></div>
+  <h3>curl</h3>
+  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>curl "https://YOUR-SITE/api/status?host=geo.example.net&amp;edition=bedrock"
+curl "https://YOUR-SITE/api/status/batch?hosts=a.example.com,b.example.com:25570"</pre></div>
+</div>
+
+<div class="card" id="s-self">
+  <h2>◆ نصب شخصی (Termux / سرور)</h2>
+  <p>فقط به Node.js نسخه‌ی ۱۸ یا بالاتر نیاز دارد و پکیجی نصب نمی‌شود: <code class="i">node server.js</code></p>
+  <div class="ptable">
+    <div class="prow"><div class="n">PORT</div><div>پورت اجرا (پیش‌فرض <code class="i">3000</code>)</div></div>
+    <div class="prow"><div class="n">BIND</div><div>آدرس گوش‌دادن (پیش‌فرض <code class="i">0.0.0.0</code>؛ برای فقط-محلی <code class="i">127.0.0.1</code>)</div></div>
+    <div class="prow"><div class="n">ALLOW_ORIGIN</div><div>مقدار CORS (پیش‌فرض <code class="i">*</code>)</div></div>
+    <div class="prow"><div class="n">CACHE_TTL</div><div>مدت کش به میلی‌ثانیه (پیش‌فرض <code class="i">15000</code>)</div></div>
+    <div class="prow"><div class="n">TRUST_PROXY</div><div><code class="i">1</code> وقتی پشت reverse proxy (مثل Render) هستی تا IP واقعی کاربر برای rate limit خوانده شود.</div></div>
+    <div class="prow"><div class="n">TRUST_PROXY_HOPS</div><div>اختیاری: تعداد proxyهای مورد اعتماد؛ IP از انتهای <code class="i">X-Forwarded-For</code> خوانده می‌شود تا قابل جعل نباشد.</div></div>
+    <div class="prow"><div class="n">DNS_SERVERS</div><div>اختیاری: <code class="i">1.1.1.1,8.8.8.8</code> — برای Termux/اندروید اگر resolver سیستم SRV را جواب ندهد.</div></div>
+  </div>
+  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>PORT=8080 BIND=127.0.0.1 DNS_SERVERS=1.1.1.1,8.8.8.8 node server.js</pre></div>
+</div>
+
+</section>
 
 <footer class="ft">CraftStatus v${VERSION} — Zero-Dependency</footer>
 </div>
@@ -3466,6 +3730,76 @@ showEmpty();
       setTimeout(function(){ check(false); }, 250);
     }
   } catch(_){}
+})();
+
+/* ===== Tabs + API docs ===== */
+(function(){
+  var tabs = document.querySelectorAll(".tab");
+  function showTab(name, push){
+    for(var i=0;i<tabs.length;i++){
+      var on = tabs[i].getAttribute("data-tab") === name;
+      tabs[i].classList.toggle("on", on);
+      tabs[i].setAttribute("aria-selected", on ? "true" : "false");
+    }
+    $("tab-check").hidden = name !== "check";
+    $("tab-api").hidden = name !== "api";
+    if(push){
+      try { history.replaceState(null, "", name === "api" ? "#api" : location.pathname + location.search); } catch(e){}
+    }
+  }
+  for(var i=0;i<tabs.length;i++){
+    tabs[i].addEventListener("click", function(){ showTab(this.getAttribute("data-tab"), true); window.scrollTo(0, 0); });
+  }
+  if(location.hash === "#api") showTab("api", false);
+  window.addEventListener("hashchange", function(){ showTab(location.hash === "#api" ? "api" : "check", false); });
+
+  var base = location.origin;
+  var bases = document.querySelectorAll(".baseurl");
+  for(var b=0;b<bases.length;b++) bases[b].textContent = base;
+  var pres = document.querySelectorAll("#tab-api pre");
+  for(var p=0;p<pres.length;p++) pres[p].textContent = pres[p].textContent.split("https://YOUR-SITE").join(base);
+
+  $("tab-api").addEventListener("click", function(e){
+    var g = e.target.closest("[data-goto]");
+    if(g){
+      var el = $(g.getAttribute("data-goto"));
+      if(el) el.scrollIntoView({behavior:"smooth", block:"start"});
+      return;
+    }
+    var cc = e.target.closest("[data-cc]");
+    if(cc){
+      var pre = cc.parentNode.querySelector("pre");
+      if(pre) copy(pre.textContent);
+      return;
+    }
+    var tr = e.target.closest("[data-try]");
+    if(tr){
+      var path = tr.getAttribute("data-try");
+      var out = tr.nextElementSibling;
+      if(!out || !out.classList.contains("tryout")) return;
+      out.textContent = "";
+      if(path.indexOf("/api/badge") === 0){
+        var img = document.createElement("img");
+        img.alt = "badge";
+        img.src = path + "&_=" + Date.now();
+        out.appendChild(img);
+        return;
+      }
+      tr.disabled = true;
+      out.textContent = "...";
+      fetch(path).then(function(r){ return r.text(); }).then(function(t){
+        var s = t;
+        try { s = JSON.stringify(JSON.parse(t), function(k, v){
+          return (typeof v === "string" && v.length > 120) ? v.slice(0, 40) + "…" : v;
+        }, 2); } catch(_){}
+        out.textContent = "";
+        var box = document.createElement("div"); box.className = "codeblk";
+        var pr = document.createElement("pre"); pr.textContent = s;
+        box.appendChild(pr); out.appendChild(box);
+      }).catch(function(){ out.textContent = "خطا در ارتباط"; })
+        .then(function(){ tr.disabled = false; });
+    }
+  });
 })();
 </script>
 </body>
