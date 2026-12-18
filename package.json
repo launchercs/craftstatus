@@ -1,6 +1,6 @@
 {
   "name": "minecraft-status-api",
-  "version": "3.8.2",
+  "version": "3.12.0",
   "description": "Zero-dependency local REST API for Minecraft Java & Bedrock server status",
   "main": "server.js",
   "type": "commonjs",

@@ -1,6 +1,30 @@
 /**
- * CraftStatus — Zero-Dependency Minecraft Status API  v3.10.0
+ * CraftStatus — Zero-Dependency Minecraft Status API  v3.12.0
  * ------------------------------------------------------------------
+ * Changelog v3.12.0 (کش هوشمند + حفاظت بار):
+ *  - ادغام درخواست‌های هم‌زمان یکسان (in-flight coalescing): ۱۰۰ درخواست هم‌زمان = ۱ ping واقعی
+ *  - refresh=1 حداقل REFRESH_MIN_MS (پیش‌فرض ۵s) از چک قبلی فاصله دارد؛ X-Cache: THROTTLE
+ *  - سقف چک‌های واقعی هم‌زمان MAX_CONCURRENT_CHECKS (پیش‌فرض ۶۰) → 503 + Retry-After
+ *  - هر هاست در batch یک واحد از rate limit مصرف می‌کند
+ *  - status / batch / badge همگی از همین کش مشترک استفاده می‌کنند
+ * Changelog v3.11.3 (رفع باگ):
+ *  - پیام اشتباه IPV6_NOT_ALLOWED برای host:abc → خطای فرمت
+ *  - پورت سخت‌گیرانه: فقط رقم (1e3 / 0x10 دیگر قبول نمی‌شود)
+ *  - هدر Host خراب دیگر 500 نمی‌دهد؛ /api/status/ با اسلش انتهایی هم کار می‌کند
+ *  - دامنه‌ی یونیکد (فارسی/IDN) به punycode تبدیل می‌شود؛ نقطه‌ی انتهایی حذف می‌شود
+ *  - players/version نامعتبر از سرور ماینکرفت دیگر NaN/شیء خام نمی‌دهد
+ *  - keepAliveTimeout=65s برای جلوگیری از 502 پراکنده روی Render؛ بستن اتصال‌های idle هنگام shutdown
+ *  - حذف detail از خطای 500 (نشت اطلاعات داخلی)
+ * Changelog v3.11.2:
+ *  - 10.x و 100.x (از جمله 100.64/10) و 26.x دیگر بلاک نیستند؛ STRICT_PRIVATE=1 برای بلاک مجدد 10.x و 100.64/10
+ *  - همچنان بلاک: localhost، 127.x، 192.168.x، 172.16-31.x، 169.254.x، 0.x، multicast/رزرو، IPv6
+ * Changelog v3.11.1:
+ *  - SEC: IPv6 کامل بلاک شد (خام، [::1]، zone id)؛ کد خطا IPV6_NOT_ALLOWED. فقط IPv4 عمومی و رکورد A
+ *  - /api/dns دیگر AAAA نمی‌پرسد (فیلد aaaa حذف شد)
+ *  - localhost / 127.x / 10.x / 192.168.x / 172.16-31.x / 100.64/10 همچنان بلاک‌اند
+ * Changelog v3.11.0:
+ *  - REFACTOR: صفحه‌ی وب از server.js جدا شد → public/index.html + style.css + app.js
+ *  - اگر public/ کنار server.js نباشد، API کار می‌کند و هشدار چاپ می‌شود
  * Changelog v3.10.0:
  *  - NEW: تب «مستندات API» در صفحه‌ی اصلی (پارامترها، نمونه پاسخ، خطاها، نمونه کد، دکمه‌ی امتحان)
  *  - صفحه دو تب دارد: بررسی سرور / مستندات (لینک مستقیم: /#api)
@@ -49,11 +73,13 @@ const net   = require("net");
 const dgram = require("dgram");
 const zlib  = require("zlib");
 const dns   = require("dns").promises;
+const fs    = require("fs");
+const nodePath = require("path");
 
 // =====================================================================
 // Version + Config
 // =====================================================================
-const VERSION = "3.10.0";
+const VERSION = "3.12.0";
 
 const PORT         = Number.isFinite(Number(process.env.PORT)) ? Number(process.env.PORT) : 3000;
 const BIND         = process.env.BIND || "0.0.0.0";
@@ -64,6 +90,10 @@ const TRUST_PROXY  = process.env.TRUST_PROXY === "1";
 const TRUST_PROXY_HOPS = Math.max(0, parseInt(process.env.TRUST_PROXY_HOPS, 10) || 0);
 const CACHE_TTL    = Math.max(0, Number(process.env.CACHE_TTL) || 15000);
 const CACHE_MAX    = 500;
+// حداقل فاصله‌ی «چک تازه» برای یک هاست (refresh=1 نمی‌تواند زودتر از این کش را دور بزند)
+const REFRESH_MIN_MS = Math.max(0, Number(process.env.REFRESH_MIN_MS) || 5000);
+// سقف چک‌های واقعی هم‌زمان (TCP/UDP)؛ بیشتر از آن 503 + Retry-After
+const MAX_CONCURRENT_CHECKS = Math.max(1, parseInt(process.env.MAX_CONCURRENT_CHECKS, 10) || 60);
 const SRV_TTL      = 5 * 60 * 1000;
 const SRV_CACHE_MAX = 500;
 
@@ -98,6 +128,9 @@ const metrics = {
   dnsRequests: 0,
   cacheHits: 0,
   cacheMisses: 0,
+  coalesced: 0,
+  refreshThrottled: 0,
+  busyRejected: 0,
   rateLimited: 0,
   errors: 0,
   byEdition: { java: 0, bedrock: 0, auto: 0, both: 0 }
@@ -151,12 +184,9 @@ function safeResolveSrv(name) {
 function safeResolve4(name) {
   return withTimeout(dns.resolve4(name), DNS_TIMEOUT_MS, "DNS_TIMEOUT");
 }
-function safeResolve6(name) {
-  return withTimeout(dns.resolve6(name), DNS_TIMEOUT_MS, "DNS_TIMEOUT");
-}
 function safeLookup(name) {
   return withTimeout(
-    dns.lookup(name, { all: true, order: "ipv4first" }),
+    dns.lookup(name, { all: true, family: 4 }),
     DNS_TIMEOUT_MS, "DNS_TIMEOUT"
   );
 }
@@ -604,13 +634,59 @@ function approxSize(v) {
   try { return JSON.stringify(v).length; } catch (_) { return 4096; }
 }
 
-function cacheGet(key) {
+// بدون تغییر ترتیب LRU؛ فقط سن ورودی تازه (منقضی‌نشده) را برمی‌گرداند
+function cachePeek(key) {
   const e = cache.get(key);
-  if (!e) return null;
-  cache.delete(key);
-  if (Date.now() > e.expiresAt) { cacheBytes -= e.size; return null; }
-  cache.set(key, e);
-  return e.value;
+  if (!e || Date.now() > e.expiresAt) return null;
+  return { value: e.value, age: Date.now() - (e.cachedAt || 0) };
+}
+
+// ---------------------------------------------------------------------
+// کش هوشمند چک‌ها:
+//  1) HIT      : نتیجه‌ی تازه در کش
+//  2) THROTTLE : refresh=1 ولی کمتر از REFRESH_MIN_MS از چک قبلی گذشته → همان کش
+//  3) JOIN     : همین چک هم‌اکنون در حال اجراست → به همان پاسخ می‌پیوندیم (یک ping واقعی)
+//  4) MISS     : چک واقعی؛ اگر سقف هم‌زمانی پر باشد BUSY پرتاب می‌شود
+// ---------------------------------------------------------------------
+const inflight = new Map();
+let activeChecks = 0;
+
+async function cachedCheck(key, runner, forceFresh) {
+  const peek = cachePeek(key);
+  if (peek) {
+    if (!forceFresh) { metrics.cacheHits++; return { value: peek.value, state: "HIT" }; }
+    if (peek.age < REFRESH_MIN_MS) { metrics.refreshThrottled++; metrics.cacheHits++; return { value: peek.value, state: "THROTTLE" }; }
+  }
+  const running = inflight.get(key);
+  if (running) {
+    metrics.coalesced++;
+    return { value: await running, state: "JOIN" };
+  }
+  if (activeChecks >= MAX_CONCURRENT_CHECKS) {
+    metrics.busyRejected++;
+    const err = new Error("BUSY");
+    err.code = "BUSY";
+    throw err;
+  }
+  metrics.cacheMisses++;
+  activeChecks++;
+  const p = (async () => {
+    try {
+      const r = await runner();
+      if (r) cacheSet(key, r);
+      return r;
+    } finally {
+      activeChecks--;
+      inflight.delete(key);
+    }
+  })();
+  inflight.set(key, p);
+  return { value: await p, state: forceFresh ? "BYPASS" : "MISS" };
+}
+
+function sendBusy(res) {
+  res.setHeader("Retry-After", "2");
+  return sendJson(res, 503, { success: false, error: "Server is busy. Try again in a few seconds.", code: "BUSY", retry_after: 2 });
 }
 
 function cacheSet(key, value) {
@@ -623,16 +699,19 @@ function cacheSet(key, value) {
     cache.delete(k);
     if (e) cacheBytes -= e.size;
   }
-  cache.set(key, { value, expiresAt: Date.now() + CACHE_TTL, size });
+  cache.set(key, { value, expiresAt: Date.now() + CACHE_TTL, cachedAt: Date.now(), size });
   cacheBytes += size;
 }
 
 // =====================================================================
 // Validation + SSRF guard
 // =====================================================================
+// 10.x و 100.64/10 به‌درخواست مالک پروژه به‌صورت پیش‌فرض مجازند (شبکه‌های خصوصی/VPN مثل 26.x و 100.x).
+// نصب عمومی و حساس: STRICT_PRIVATE=1 → این دو بازه هم بلاک می‌شوند.
+const STRICT_PRIVATE = process.env.STRICT_PRIVATE === "1";
 const BLOCKED_IPV4_PATTERNS = [
-  /^0\./, /^10\./,
-  /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./,
+  /^0\./,
+  ...(STRICT_PRIVATE ? [/^10\./, /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./] : []),
   /^127\./, /^169\.254\./,
   /^172\.(1[6-9]|2\d|3[01])\./,
   /^192\.0\.0\./, /^192\.0\.2\./, /^192\.168\./,
@@ -644,43 +723,38 @@ const BLOCKED_HOST_PATTERNS = [
   /^localhost$/i, /\.local$/i, /\.internal$/i, /\.home$/i, /\.lan$/i
 ];
 
-const BLOCKED_IPV6_PATTERNS = [
-  /^::$/, /^::1$/, /^fe80:/i, /^fc[0-9a-f]{2}:/i, /^fd[0-9a-f]{2}:/i,
-  /^::ffff:(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i, /^::ffff:0:/i
-];
-
 function isPrivateIPv4(ip) { return BLOCKED_IPV4_PATTERNS.some(rx => rx.test(ip)); }
-function isPrivateIPv6(ip) {
-  const lower = String(ip).toLowerCase();
-  if (BLOCKED_IPV6_PATTERNS.some(rx => rx.test(lower))) return true;
-  // fe80::/10 (fe80–febf) link-local
-  if (/^fe[89ab][0-9a-f]:/i.test(lower)) return true;
-  // IPv4-mapped in dotted form: ::ffff:a.b.c.d
-  let m = /^(?:0{0,4}:){0,5}:?ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(lower);
-  if (m) return isPrivateIPv4(m[1]);
-  // IPv4-mapped in hex form: ::ffff:7f00:1
-  m = /^(?:0{0,4}:){0,5}:?ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(lower);
-  if (m) {
-    const hi = parseInt(m[1], 16), lo = parseInt(m[2], 16);
-    return isPrivateIPv4([hi >> 8, hi & 255, lo >> 8, lo & 255].join("."));
-  }
-  return false;
+// IPv6 به‌طور کامل پشتیبانی/مجاز نیست: هر آدرس شامل ":" (IPv6، [::1]، zone id و …)
+// یا IPv6 خام بلاک می‌شود. فقط IPv4 عمومی و دامنه‌هایی که رکورد A دارند کار می‌کنند.
+function isIPv6Host(host) {
+  const h = String(host || "").trim();
+  return h.startsWith("[") || (h.match(/:/g) || []).length >= 2 || net.isIPv6(h);
+}
+
+// کد خطای مناسب برای هاست بلاک‌شده
+function blockCode(host) {
+  return isIPv6Host(host) ? "IPV6_NOT_ALLOWED" : "PRIVATE_ADDRESS";
+}
+function blockMessage(host) {
+  return isIPv6Host(host)
+    ? "IPv6 addresses are not supported. Use an IPv4 address or a domain with an A record."
+    : "This host is blocked for security reasons (private/reserved address).";
 }
 
 function isPrivateHost(host) {
   if (!host) return true;
   const lower = String(host).toLowerCase().trim();
   if (BLOCKED_HOST_PATTERNS.some(rx => rx.test(lower))) return true;
+  if (isIPv6Host(lower)) return true;
+  if (lower.includes(":")) return true;   // "host:abc" و مشابه؛ توسط validateHost پیشاپیش رد می‌شود
   if (net.isIPv4(lower)) return isPrivateIPv4(lower);
-  if (net.isIPv6(lower)) return isPrivateIPv6(lower);
   return false;
 }
 
 async function resolveAndValidate(host) {
-  if (isPrivateHost(host)) return { ok: false, code: "PRIVATE_ADDRESS" };
-  if (net.isIP(host)) {
-    const isV6 = net.isIPv6(host);
-    return { ok: true, addresses: [{ address: host, family: isV6 ? 6 : 4 }] };
+  if (isPrivateHost(host)) return { ok: false, code: blockCode(host) };
+  if (net.isIPv4(host)) {
+    return { ok: true, addresses: [{ address: host, family: 4 }] };
   }
   // نکته: SRV اینجا اعمال نمی‌شود؛ فقط checkJava آن را (در صورت لزوم) حل می‌کند
   // و target را به این تابع می‌دهد. وگرنه Bedrock / پورت صریح / fallback به IP اشتباه می‌رفتند.
@@ -688,12 +762,24 @@ async function resolveAndValidate(host) {
   try { addrs = await safeLookup(host); } catch (_) {}
   if (!addrs.length) return { ok: false, code: "DNS_LOOKUP_FAILED" };
 
+  // فقط IPv4؛ اگر دامنه فقط AAAA داشته باشد، DNS_LOOKUP_FAILED می‌شود
+  addrs = addrs.filter(a => a.family === 4 && net.isIPv4(a.address));
+  if (!addrs.length) return { ok: false, code: "DNS_LOOKUP_FAILED" };
   for (const a of addrs) {
-    if (net.isIPv4(a.address) && isPrivateIPv4(a.address)) return { ok: false, code: "PRIVATE_ADDRESS" };
-    if (net.isIPv6(a.address) && isPrivateIPv6(a.address)) return { ok: false, code: "PRIVATE_ADDRESS" };
+    if (isPrivateIPv4(a.address)) return { ok: false, code: "PRIVATE_ADDRESS" };
   }
-  addrs.sort((a, b) => (a.family === 4 ? 0 : 1) - (b.family === 4 ? 0 : 1));
   return { ok: true, addresses: addrs };
+}
+
+// دامنه‌ی یونیکد (مثلاً فارسی) → punycode؛ نقطه‌ی انتهایی حذف می‌شود
+const nodeUrl = require("url");
+function toAsciiHost(h) {
+  let x = String(h || "").trim().replace(/\.+$/, "");
+  if (/[^\x00-\x7f]/.test(x)) {
+    const a = nodeUrl.domainToASCII(x);
+    if (a) x = a;
+  }
+  return x;
 }
 
 function validateHost(host) {
@@ -701,6 +787,11 @@ function validateHost(host) {
   const h = host.trim();
   if (h.length < 1 || h.length > 253) return { ok: false, error: "host length invalid" };
   if (/[\s<>"'`;|&$\\]/.test(h)) return { ok: false, error: "host contains illegal characters" };
+  // یک ":" باقی‌مانده (مثل host:abc) یعنی فرمت نامعتبر؛ IPv6 (چند ":") جداگانه با IPV6_NOT_ALLOWED رد می‌شود
+  const colons = (h.match(/:/g) || []).length;
+  if (colons === 1 && !/^[a-z][a-z0-9+.-]*:\/\//i.test(h) && !/^[^:]+:\d{1,5}$/.test(h)) {
+    return { ok: false, error: "host format is invalid (expected host or host:port)" };
+  }
   return { ok: true, value: h };
 }
 
@@ -709,13 +800,13 @@ function validateHost(host) {
 function splitHostPort(h) {
   let x = String(h).trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").replace(/[\/?#].*$/, "");
   const m = /^([^:]+):(\d{1,5})$/.exec(x);
-  if (m) return { host: m[1], port: m[2] };
-  return { host: x, port: null };
+  if (m) return { host: toAsciiHost(m[1]), port: m[2] };
+  return { host: toAsciiHost(x), port: null };
 }
 
 function validatePort(port) {
   if (port === undefined || port === null || port === "") return { ok: true, value: null };
-  const p = Number(port);
+  const p = /^\d{1,5}$/.test(String(port).trim()) ? Number(port) : NaN;
   if (!Number.isInteger(p) || p < 1 || p > 65535) {
     return { ok: false, error: "port must be an integer between 1 and 65535" };
   }
@@ -817,11 +908,16 @@ function sanitizeSample(sample) {
   });
 }
 
+function safeInt(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+}
+
 function buildJavaResult(host, port, r, checkedAt, srvInfo) {
   if (!r.success) return buildOfflineResult(host, port, "java", r.error, checkedAt);
   const d = r.data || {};
   const motdRaw = typeof d.description === "string" ? d.description : extractText(d.description);
-  const versionName = d.version ? d.version.name : null;
+  const versionName = (d.version && typeof d.version.name === "string") ? d.version.name.slice(0, 200) : null;
 
   return {
     success: true,
@@ -838,14 +934,14 @@ function buildJavaResult(host, port, r, checkedAt, srvInfo) {
       weight: srvInfo.weight
     } : null,
     version: d.version
-      ? { name: versionName || null, protocol: d.version.protocol ?? null }
+      ? { name: versionName || null, protocol: Number.isFinite(Number(d.version.protocol)) ? Number(d.version.protocol) : null }
       : null,
     software: detectSoftware(versionName),
     motd: stripColorCodes(motdRaw),
     motd_raw: motdRaw,
     players: {
-      online: Number(d.players?.online || 0),
-      max:    Number(d.players?.max    || 0),
+      online: safeInt(d.players?.online),
+      max:    safeInt(d.players?.max),
       sample: sanitizeSample(d.players?.sample)
     },
     ping: r.ping,
@@ -1383,2427 +1479,31 @@ function originFor(req) {
 // =====================================================================
 // Landing page HTML
 // =====================================================================
-const LANDING_HTML = `<!DOCTYPE html>
-<html lang="fa" dir="rtl" data-theme="dark">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0f0f0f">
-<meta name="description" content="بررسی آنلاین‌بودن، پینگ و تعداد بازیکنان سرور ماینکرفت (Java و Bedrock)">
-<meta property="og:type" content="website">
-<meta property="og:site_name" content="CraftStatus">
-<meta property="og:title" content="CraftStatus — Minecraft Server Status">
-<meta property="og:description" content="Java + Bedrock — وضعیت، پینگ و بازیکنان سرور ماینکرفت">
-<meta property="og:image" content="__ORIGIN__/og.png">
-<meta property="og:image:width" content="1200">
-<meta property="og:image:height" content="630">
-<meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="CraftStatus — Minecraft Server Status">
-<meta name="twitter:image" content="__ORIGIN__/og.png">
-<link rel="icon" type="image/svg+xml" href="/icon.svg">
-<link rel="icon" type="image/png" sizes="512x512" href="/icon.png">
-<link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="manifest" href="/manifest.webmanifest">
-<title>CraftStatus — Minecraft Server Status</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=VT323&family=Vazirmatn:wght@400;700&display=swap" rel="stylesheet">
-<style>
-*{box-sizing:border-box;margin:0;padding:0}
-
-/* ============================================================ */
-/* === THEME VARIABLES                                       === */
-/* ============================================================ */
-:root{
-  --bg:#0f0f0f;--card:#1a1a1a;--card-2:#242424;--border:#2a2a2a;
-  --accent:#4ade80;--accent-2:#4aedd9;--danger:#ef4444;--warn:#fbbf24;
-  --text:#e5e5e5;--muted:#8a8a8a;--muted-2:#5a5a5a;
-  --motd-bg:#000000;--motd-fg:#ffffff;
-  --bar-track:#000000;
-  --code-bg:#000000;--code-fg:#4ade80;
-  --grid-line:#2a2a2a;
-  --pill-bg:#242424;--pill-fg:#e5e5e5;--pill-border:#2a2a2a;
-  --inner-bg:#151515;
-}
-:root[data-theme="light"]{
-  --bg:#eef1f5;
-  --card:#ffffff;
-  --card-2:#f5f7fa;
-  --border:#d8dde5;
-  --accent:#16a34a;
-  --accent-2:#0e7490;
-  --danger:#dc2626;
-  --warn:#d97706;
-  --text:#111827;
-  --muted:#5b6573;
-  --muted-2:#64748b;
-  --motd-bg:#1a1a1a;
-  --motd-fg:#f5f5f5;
-  --bar-track:#d8dde5;
-  --code-bg:#f8fafc;
-  --code-fg:#0f766e;
-  --grid-line:#94a3b8;
-  --pill-bg:#f1f5f9;
-  --pill-fg:#0f172a;
-  --pill-border:#d8dde5;
-  --inner-bg:#f8fafc;
-}
-
-html,body{
-  height:100%;
-  -webkit-text-size-adjust:100%;
-  -moz-text-size-adjust:100%;
-  text-size-adjust:100%;
-}
-body{
-  font-family:'Vazirmatn',Tahoma,system-ui,sans-serif;
-  background:var(--bg);color:var(--text);
-  padding:16px 12px 40px;line-height:1.7;
-  -webkit-font-smoothing:antialiased;
-  transition:background .25s,color .25s;
-}
-.wrap{max-width:720px;margin:0 auto}
-.hd{text-align:center;margin-bottom:20px}
-.hd .logo{
-  display:block;width:72px;height:72px;margin:0 auto 10px;
-  border-radius:16px;image-rendering:pixelated;
-  box-shadow:0 8px 24px rgba(74,222,128,.25);
-}
-.hd h1{font-size:22px;font-weight:700;letter-spacing:-.5px}
-.hd h1 span{color:var(--accent-2)}
-.hd p{color:var(--muted);font-size:12px;margin-top:4px}
-.card{
-  background:var(--card);border:1px solid var(--border);
-  border-radius:12px;padding:16px;margin-bottom:14px;
-  transition:background .25s,border-color .25s;
-}
-.row{display:grid;gap:10px;grid-template-columns:1fr 90px 110px;margin-bottom:12px}
-.row .full{grid-column:1/-1}
-label{display:block;color:var(--muted);font-size:11px;font-weight:700;margin-bottom:6px}
-input,select{
-  width:100%;color:var(--text);background:var(--inner-bg);
-  border:1px solid var(--border);border-radius:8px;
-  padding:11px 12px;font-size:14px;font-family:inherit;
-  outline:none;transition:border-color .15s,background .25s;
-}
-input:focus,select:focus{border-color:var(--accent)}
-input[type=text],input[type=number]{direction:ltr;text-align:left;font-family:'VT323',monospace;font-size:18px}
-select{cursor:pointer;appearance:none;font-weight:700;font-size:12px;text-align:center;padding-right:12px}
-select option{background:var(--card);color:var(--text)}
-.btn{
-  width:100%;cursor:pointer;font-family:inherit;
-  background:var(--accent);color:#0a1a0a;border:0;
-  border-radius:10px;padding:14px;font-size:14px;font-weight:700;
-  display:flex;align-items:center;justify-content:center;gap:8px;
-  transition:.15s;letter-spacing:.5px;
-}
-:root[data-theme="light"] .btn{color:#ffffff}
-.btn:hover{filter:brightness(1.08)}
-.btn:active{transform:scale(.98)}
-.btn:disabled{opacity:.6;cursor:not-allowed}
-.btn .spin{
-  width:14px;height:14px;border:2px solid rgba(0,0,0,.2);
-  border-top-color:#0a1a0a;border-radius:50%;
-  animation:sp .8s linear infinite;display:none;
-}
-:root[data-theme="light"] .btn .spin{
-  border-color:rgba(255,255,255,.3);
-  border-top-color:#ffffff;
-}
-.btn.loading .spin{display:inline-block}
-@keyframes sp{to{transform:rotate(360deg)}}
-.recent{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
-.recent:empty{display:none}
-.chip{
-  background:var(--card-2);border:1px solid var(--border);
-  border-radius:6px;padding:6px 10px;font-size:11px;
-  color:var(--text);cursor:pointer;font-family:'VT323',monospace;
-  direction:ltr;display:inline-flex;align-items:center;gap:6px;
-  transition:.15s;
-}
-.chip:hover{background:var(--inner-bg);border-color:var(--accent)}
-.chip .tag{
-  background:var(--accent);color:#0a1a0a;font-weight:700;
-  font-size:9px;padding:1px 5px;border-radius:3px;font-family:sans-serif;
-}
-:root[data-theme="light"] .chip .tag{color:#ffffff}
-.chip .tag.both{background:linear-gradient(90deg,#4ade80,#4aedd9)}
-.chip .det{color:var(--muted);font-size:9px}
-.state{text-align:center;padding:32px 12px;color:var(--muted)}
-.state .ico{font-size:36px;margin-bottom:10px;opacity:.7}
-.state .ttl{font-size:14px;font-weight:700;color:var(--text);margin-bottom:4px}
-.state .dsc{font-size:12px}
-.skel{padding:8px 0}
-.sk{height:14px;background:linear-gradient(90deg,var(--card) 25%,var(--card-2) 50%,var(--card) 75%);
-  background-size:200% 100%;animation:sh 1.2s infinite;border-radius:4px;margin:8px 0}
-.sk.big{height:60px}
-.sk.mid{height:40px;width:60%;margin-left:auto;margin-right:auto}
-@keyframes sh{0%{background-position:200% 0}100%{background-position:-200% 0}}
-.srv{
-  background:var(--card);border:1px solid var(--border);
-  border-radius:12px;padding:16px;animation:fade .3s;
-  transition:background .25s,border-color .25s;
-  position:relative;
-}
-@keyframes fade{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
-.head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px;flex-wrap:wrap}
-.head .badges{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.status-badge{
-  display:inline-flex;align-items:center;gap:6px;
-  padding:5px 10px;border-radius:20px;font-size:11px;font-weight:700;
-}
-.status-badge.on{background:rgba(74,222,128,.15);color:var(--accent)}
-.status-badge.off{background:rgba(239,68,68,.15);color:var(--danger)}
-:root[data-theme="light"] .status-badge.on{background:rgba(22,163,74,.12);color:#15803d}
-:root[data-theme="light"] .status-badge.off{background:rgba(220,38,38,.12);color:#b91c1c}
-.status-badge .dt{width:6px;height:6px;border-radius:50%;background:currentColor}
-.status-badge.on .dt{animation:pulse 1.5s infinite}
-@keyframes pulse{50%{opacity:.3}}
-.cache-badge{
-  background:rgba(74,237,217,.15);color:var(--accent-2);
-  font-size:10px;font-weight:700;padding:4px 9px;border-radius:20px;
-  direction:ltr;font-family:'VT323',monospace;
-}
-:root[data-theme="light"] .cache-badge{background:rgba(8,145,178,.12);color:#0e7490}
-.ping{
-  font-family:'VT323',monospace;font-size:18px;
-  padding:4px 10px;border-radius:6px;direction:ltr;
-}
-.ping.good{background:rgba(74,222,128,.15);color:var(--accent)}
-.ping.ok{background:rgba(251,191,36,.15);color:var(--warn)}
-.ping.bad{background:rgba(239,68,68,.15);color:var(--danger)}
-:root[data-theme="light"] .ping.good{background:rgba(22,163,74,.12);color:#15803d}
-:root[data-theme="light"] .ping.ok{background:rgba(217,119,6,.12);color:#b45309}
-:root[data-theme="light"] .ping.bad{background:rgba(220,38,38,.12);color:#b91c1c}
-.srv-id{display:flex;flex-direction:column;align-items:center;gap:10px;margin-bottom:14px}
-.icon{
-  width:80px;height:80px;border-radius:10px;
-  border:2px solid var(--border);background:var(--inner-bg);
-  display:flex;align-items:center;justify-content:center;
-  font-size:40px;object-fit:cover;
-}
-.host-line{
-  display:flex;align-items:center;gap:8px;
-  background:var(--inner-bg);border:1px solid var(--border);
-  border-radius:8px;padding:8px 12px;direction:ltr;
-  font-family:'VT323',monospace;font-size:18px;
-  max-width:100%;overflow:hidden;
-}
-.host-line .ed{
-  background:#1e3a8a;color:#93c5fd;font-size:9px;
-  padding:2px 6px;border-radius:3px;font-family:sans-serif;font-weight:700;
-  letter-spacing:.5px;flex-shrink:0;
-}
-.host-line .ad{color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.copy-ic{
-  background:transparent;border:0;color:var(--muted);
-  cursor:pointer;padding:2px 4px;font-size:14px;
-}
-.copy-ic:hover{color:var(--accent)}
-.srv-rec{
-  font-size:12px;color:#c4b5fd;direction:ltr;
-  background:rgba(139,92,246,.1);border:1px solid rgba(139,92,246,.3);
-  border-radius:6px;padding:5px 10px;font-family:'VT323',monospace;
-}
-:root[data-theme="light"] .srv-rec{
-  background:rgba(124,58,237,.08);
-  border-color:rgba(124,58,237,.25);
-  color:#6d28d9;
-}
-.players{
-  background:var(--inner-bg);border:1px solid var(--border);
-  border-radius:8px;padding:14px;margin-bottom:12px;
-}
-.players .ttl-row{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
-.players .ttl-row .lbl{font-size:12px;color:var(--muted);font-weight:700}
-.players .ttl-row .cnt{font-family:'VT323',monospace;font-size:22px;color:var(--accent-2);direction:ltr}
-.players .ttl-row .cnt .mx{color:var(--muted)}
-
-/* === Progress bar (FIX v3.8.1) === */
-.bar{
-  height:8px;
-  background:var(--bar-track);
-  border-radius:4px;
-  overflow:hidden;
-  margin-bottom:4px;
-  transition:background .25s;
-}
-.bar-fill{
-  height:100%;
-  background:linear-gradient(90deg,#4ade80,#4aedd9);
-  border-radius:4px;
-  transition:width .6s;
-}
-:root[data-theme="light"] .bar-fill{
-  background:linear-gradient(90deg,#16a34a,#0891b2);
-}
-
-.smp{margin-top:12px;padding-top:12px;border-top:1px dashed var(--border)}
-.smp-ttl{font-size:11px;color:var(--muted);font-weight:700;margin-bottom:8px}
-.smp-list{display:flex;flex-wrap:wrap;gap:6px}
-.smp-item{
-  background:var(--pill-bg);
-  color:var(--pill-fg);
-  border:1px solid var(--pill-border);
-  border-radius:6px;padding:5px 9px;
-  font-family:'VT323',monospace;font-size:14px;
-  direction:ltr;white-space:nowrap;max-width:100%;
-  overflow-x:auto;overflow-y:hidden;line-height:1.5;
-  transition:background .25s,color .25s,border-color .25s;
-}
-.smp-item::-webkit-scrollbar{height:0}
-/* Minecraft color codes are tuned for a dark background (same as .motd),
-   so sample names keep a dark pill in the light theme. */
-:root[data-theme="light"] .smp-item{
-  background:var(--motd-bg);
-  color:var(--motd-fg);
-  border-color:#2a2a2a;
-}
-
-.stats{
-  display:grid;
-  grid-template-columns:1fr 1fr;
-  gap:8px;
-  margin-bottom:12px;
-  align-items:start;
-}
-.st{
-  background:var(--inner-bg);border:1px solid var(--border);
-  border-radius:8px;padding:12px 14px;
-  display:flex;flex-direction:column;justify-content:center;
-  gap:4px;min-height:0;min-width:0;
-}
-.st .lbl{color:var(--muted);font-size:10px;font-weight:700;letter-spacing:.3px;line-height:1.4}
-.st .val{
-  font-size:13px;font-weight:700;
-  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;
-}
-.st .val.mono{font-family:'VT323',monospace;font-size:18px;color:var(--accent-2);direction:ltr;font-weight:400}
-
-/* === MOTD === */
-.motd{
-  background:var(--motd-bg);color:var(--motd-fg);
-  border:1px solid var(--border);
-  border-radius:8px;padding:18px 14px;margin-top:12px;
-  text-align:center;font-family:'VT323',monospace;
-  font-size:17px;line-height:1.8;white-space:pre-wrap;
-  word-break:break-word;min-height:50px;
-  direction:ltr;unicode-bidi:isolate;letter-spacing:.4px;
-  transition:background .25s;
-}
-.motd > bdi{ display: inline; }
-.motd-empty{color:var(--muted-2);font-size:12px;font-style:italic;direction:ltr}
-:root[data-theme="light"] .motd-empty{color:#9ca3af}
-:root[data-theme="light"] input::placeholder{color:#64748b;opacity:1}
-:root[data-theme="light"] .docs-ttl{color:#15803d}
-:root[data-theme="light"] .copy-ic:hover{color:#15803d}
-:root[data-theme="light"] .hd h1 span{color:#0e7490}
-
-/* ============================================================ */
-/* === ADVANCED SPARKLINE (v3.8.1)                           === */
-/* ============================================================ */
-.spark-wrap{
-  margin-top:12px;
-  background:var(--inner-bg);
-  border:1px solid var(--border);
-  border-radius:10px;
-  padding:10px 12px 12px;
-  direction:ltr;
-  transition:border-color .3s, box-shadow .3s, background .25s;
-  position:relative;
-  overflow:hidden;
-}
-.spark-wrap.flash{
-  animation:spkFlash .8s ease;
-}
-@keyframes spkFlash{
-  0%{ border-color:var(--accent); box-shadow:0 0 0 0 rgba(74,222,128,.5); }
-  60%{ border-color:var(--accent); box-shadow:0 0 0 6px rgba(74,222,128,0); }
-  100%{ border-color:var(--border); box-shadow:0 0 0 0 rgba(74,222,128,0); }
-}
-.spark-head{
-  display:flex;
-  justify-content:space-between;
-  align-items:center;
-  flex-wrap:wrap;
-  gap:6px;
-  margin-bottom:8px;
-}
-.spark-title{
-  font-size:10px;
-  color:var(--muted);
-  font-weight:700;
-  letter-spacing:.5px;
-  display:inline-flex;
-  align-items:center;
-  gap:6px;
-}
-.spark-title .count{
-  background:var(--card-2);
-  color:var(--text);
-  padding:1px 6px;
-  border-radius:10px;
-  font-family:'VT323',monospace;
-  font-size:11px;
-}
-:root[data-theme="light"] .spark-title .count{
-  background:#e2e8f0;
-  color:#111827;
-}
-.spark-controls{
-  display:inline-flex;
-  align-items:center;
-  gap:4px;
-  flex-wrap:wrap;
-}
-.spark-btn{
-  background:var(--card-2);
-  border:1px solid var(--border);
-  color:var(--muted);
-  border-radius:5px;
-  padding:3px 7px;
-  font-size:9px;
-  font-weight:700;
-  cursor:pointer;
-  font-family:inherit;
-  transition:.15s;
-  direction:ltr;
-  line-height:1.4;
-}
-.spark-btn:hover{color:var(--text);border-color:var(--accent)}
-.spark-btn.on{
-  background:rgba(74,222,128,.18);
-  color:var(--accent);
-  border-color:var(--accent);
-  font-weight:900;
-}
-:root[data-theme="light"] .spark-btn.on{
-  background:rgba(22,163,74,.15);
-  color:#15803d;
-}
-.spark-stats{
-  display:flex;
-  gap:6px;
-  flex-wrap:wrap;
-  margin-bottom:8px;
-  font-family:'VT323',monospace;
-  font-size:12px;
-}
-.spark-stat{
-  display:inline-flex;
-  align-items:baseline;
-  gap:4px;
-  padding:2px 8px;
-  background:var(--card-2);
-  border-radius:12px;
-  border:1px solid var(--border);
-  transition:background .25s,border-color .25s;
-}
-:root[data-theme="light"] .spark-stat{
-  background:#f1f5f9;
-  border-color:#d8dde5;
-}
-.spark-stat .k{font-size:9px;color:var(--muted);font-family:sans-serif;font-weight:700;text-transform:uppercase}
-.spark-stat .v{font-size:13px;color:var(--text)}
-:root[data-theme="light"] .spark-stat .v{color:#0f172a}
-.spark-stat.good .v{color:var(--accent)}
-.spark-stat.warn .v{color:var(--warn)}
-.spark-stat.bad  .v{color:var(--danger)}
-.spark-stat.avg .v{color:var(--accent-2)}
-:root[data-theme="light"] .spark-stat.good .v{color:#15803d}
-:root[data-theme="light"] .spark-stat.warn .v{color:#b45309}
-:root[data-theme="light"] .spark-stat.bad  .v{color:#b91c1c}
-:root[data-theme="light"] .spark-stat.avg .v{color:#0e7490}
-
-/* === Chart area (FIX v3.8.1: taller) === */
-.spark-chart{
-  position:relative;
-  width:100%;
-  height:80px;
-  margin-top:4px;
-}
-.spark-chart svg{
-  display:block;
-  width:100%;
-  height:100%;
-  overflow:visible;
-  max-width:100%;
-}
-.spark-grid-line{
-  stroke:var(--grid-line);
-  stroke-dasharray:2 3;
-  stroke-width:.7;
-  opacity:.55;
-}
-:root[data-theme="light"] .spark-grid-line{
-  opacity:.7;
-  stroke-width:.9;
-}
-
-/* === Tooltip === */
-.spark-tooltip{
-  position:absolute;
-  pointer-events:none;
-  background:var(--card);
-  border:1px solid var(--accent);
-  border-radius:6px;
-  padding:4px 8px;
-  font-family:'VT323',monospace;
-  font-size:12px;
-  color:var(--text);
-  white-space:nowrap;
-  transform:translate(-50%, -120%);
-  opacity:0;
-  transition:opacity .12s;
-  z-index:5;
-  direction:ltr;
-  box-shadow:0 4px 12px rgba(0,0,0,.4);
-}
-:root[data-theme="light"] .spark-tooltip{
-  background:#ffffff;
-  color:#111827;
-  border-color:#16a34a;
-  box-shadow:0 6px 16px rgba(0,0,0,.12);
-}
-.spark-tooltip.on{opacity:1}
-.spark-tooltip .t{
-  display:block;
-  font-size:9px;
-  color:var(--muted);
-  font-family:sans-serif;
-}
-.spark-tooltip .v{
-  color:var(--accent-2);
-  font-size:14px;
-}
-:root[data-theme="light"] .spark-tooltip .v{color:#0e7490}
-:root[data-theme="light"] .spark-tooltip .t{color:#64748b}
-
-.spark-legend{
-  display:flex;
-  justify-content:space-between;
-  align-items:center;
-  margin-top:6px;
-  font-size:9px;
-  color:var(--muted-2);
-  font-family:'VT323',monospace;
-  flex-wrap:wrap;
-  gap:6px;
-}
-:root[data-theme="light"] .spark-legend{color:#64748b}
-.spark-legend .dots{
-  display:flex;
-  align-items:center;
-  gap:8px;
-}
-.spark-legend .leg{
-  display:inline-flex;
-  align-items:center;
-  gap:3px;
-}
-.spark-legend .dot-l{
-  width:6px;height:6px;border-radius:50%;
-}
-.spark-legend .dot-l.good{background:var(--accent)}
-.spark-legend .dot-l.avg{background:var(--accent-2)}
-.spark-legend .dot-l.bad{background:var(--danger)}
-.spark-empty{
-  text-align:center;
-  padding:20px 8px;
-  font-size:11px;
-  color:var(--muted-2);
-  font-style:italic;
-}
-
-/* ============================================================ */
-/* === LIVE CONTROLS                                         === */
-/* ============================================================ */
-.live-bar{
-  display:flex;align-items:center;justify-content:space-between;
-  gap:8px;margin-top:-4px;margin-bottom:10px;flex-wrap:wrap;
-}
-.live-bar .left{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.live-bar .right{display:flex;align-items:center;gap:6px}
-
-.live-toggle{
-  display:inline-flex;align-items:center;gap:6px;
-  background:var(--card-2);border:1px solid var(--border);
-  border-radius:20px;padding:5px 10px;font-size:10px;
-  cursor:pointer;user-select:none;font-weight:700;
-  color:var(--muted);transition:.15s;direction:ltr;
-}
-.live-toggle:hover{border-color:var(--accent);color:var(--text)}
-.live-toggle.on{
-  background:rgba(74,222,128,.15);
-  border-color:var(--accent);
-  color:var(--accent);
-}
-:root[data-theme="light"] .live-toggle.on{
-  background:rgba(22,163,74,.15);
-  color:#15803d;
-  border-color:#16a34a;
-}
-.live-toggle .dot{width:6px;height:6px;border-radius:50%;background:currentColor}
-.live-toggle.on .dot{animation:pulse 1.4s infinite}
-
-.live-interval{
-  background:var(--card-2);
-  border:1px solid var(--border);
-  color:var(--text);
-  border-radius:20px;
-  padding:5px 8px;
-  font-size:10px;
-  font-weight:700;
-  cursor:pointer;
-  font-family:'VT323',monospace;
-  direction:ltr;
-  outline:none;
-  transition:.15s;
-  min-width:56px;
-  text-align:center;
-}
-.live-interval:hover{border-color:var(--accent)}
-.live-interval:focus{border-color:var(--accent)}
-
-.live-custom{
-  background:var(--card-2);
-  border:1px solid var(--border);
-  color:var(--text);
-  border-radius:20px;
-  padding:5px 8px;
-  font-size:10px;
-  font-weight:700;
-  font-family:'VT323',monospace;
-  direction:ltr;
-  outline:none;
-  width:64px;
-  text-align:center;
-  transition:.15s;
-}
-.live-custom:focus{border-color:var(--accent);color:var(--accent-2)}
-.live-custom::placeholder{color:var(--muted-2)}
-
-.next-refresh{
-  font-size:10px;
-  color:var(--muted);
-  font-family:'VT323',monospace;
-  direction:ltr;
-  padding:4px 10px;
-  background:var(--card-2);
-  border:1px solid var(--border);
-  border-radius:20px;
-  transition:.2s;
-  display:none;
-  min-width:48px;
-  text-align:center;
-}
-.next-refresh.counting{color:var(--accent-2);border-color:var(--accent-2)}
-
-.live-indicator{
-  position:absolute;top:12px;left:50%;transform:translateX(-50%);
-  font-size:9px;color:var(--accent);font-weight:700;
-  display:inline-flex;align-items:center;gap:4px;
-  direction:ltr;padding:3px 7px;
-  background:rgba(74,222,128,.1);border-radius:12px;
-}
-:root[data-theme="light"] .live-indicator{
-  background:rgba(22,163,74,.12);
-  color:#15803d;
-}
-.live-indicator .dt{
-  width:5px;height:5px;border-radius:50%;background:currentColor;
-  animation:pulse 1.4s infinite;
-}
-
-/* ============================================================ */
-
-.actions{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-top:12px}
-.actions button{
-  padding:10px 6px;font-size:11px;font-weight:700;
-  background:var(--card-2);color:var(--text);
-  border:1px solid var(--border);border-radius:8px;cursor:pointer;
-  font-family:inherit;transition:.15s;
-}
-.actions button:hover{background:var(--inner-bg);border-color:var(--accent)}
-.actions button.primary{background:var(--accent);color:#0a1a0a;border:0}
-:root[data-theme="light"] .actions button.primary{color:#ffffff}
-details{margin-top:12px}
-summary{cursor:pointer;color:var(--muted);font-size:12px;padding:6px 0;user-select:none;list-style:none}
-:root[data-theme="light"] summary{color:#5b6573}
-:root[data-theme="light"] details[open] summary{color:#111827}
-summary::-webkit-details-marker{display:none}
-summary::before{content:"▶ ";transition:.2s;display:inline-block;font-size:10px}
-details[open] summary::before{transform:rotate(90deg)}
-pre{
-  background:var(--code-bg);color:var(--code-fg);
-  border:1px solid var(--border);
-  border-radius:6px;padding:10px;overflow:auto;
-  max-height:320px;font-size:11px;
-  direction:ltr;text-align:left;font-family:'VT323',monospace;
-  transition:background .25s,color .25s;
-}
-.offline{
-  text-align:center;padding:22px 12px;
-  background:rgba(239,68,68,.05);
-  border:1px dashed rgba(239,68,68,.3);
-  border-radius:8px;margin-top:10px;
-}
-:root[data-theme="light"] .offline{
-  background:rgba(220,38,38,.04);
-  border-color:rgba(220,38,38,.25);
-}
-.offline .ico{font-size:36px;margin-bottom:8px}
-.offline .ttl{font-size:14px;font-weight:700;color:var(--danger);margin-bottom:4px}
-.offline .dsc{font-size:12px;color:var(--muted)}
-.offline .code{
-  display:inline-block;margin-top:8px;
-  background:rgba(239,68,68,.15);color:#fca5a5;
-  padding:4px 10px;border-radius:5px;
-  font-family:'VT323',monospace;font-size:14px;direction:ltr;
-}
-:root[data-theme="light"] .offline .code{background:rgba(220,38,38,.1);color:#b91c1c}
-.docs-ttl{font-size:13px;font-weight:700;margin-bottom:10px;color:var(--accent)}
-.doc{
-  background:var(--inner-bg);border:1px solid var(--border);
-  border-radius:8px;padding:10px 12px;margin-bottom:8px;
-  transition:.15s;cursor:pointer;
-}
-.doc:hover{background:var(--card-2);border-color:var(--accent)}
-.doc-head{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;margin-bottom:6px;text-align:center}
-.doc-head .doc-method{order:-1}
-.doc-name{font-size:12px;font-weight:700}
-.doc-method{
-  background:var(--accent);color:#0a1a0a;font-size:9px;
-  padding:2px 6px;border-radius:3px;font-weight:700;font-family:sans-serif;
-}
-:root[data-theme="light"] .doc-method{color:#ffffff}
-.doc-url{
-  direction:ltr;text-align:center;
-  font-family:'VT323',monospace;font-size:13px;
-  color:var(--accent-2);word-break:break-all;
-}
-.toast{
-  position:fixed;bottom:20px;left:50%;transform:translateX(-50%) translateY(80px);
-  background:var(--card);border:1px solid var(--border);
-  color:var(--text);padding:10px 18px;border-radius:8px;
-  font-size:13px;opacity:0;transition:.3s;pointer-events:none;
-  box-shadow:0 10px 30px rgba(0,0,0,.5);z-index:100;white-space:nowrap;
-}
-:root[data-theme="light"] .toast{
-  background:#1a1a1a;
-  border-color:#2a2a2a;
-  color:#f5f5f5;
-  box-shadow:0 10px 30px rgba(0,0,0,.25);
-}
-.toast.on{transform:translateX(-50%) translateY(0);opacity:1}
-.ft{text-align:center;color:var(--muted-2);font-size:11px;margin-top:20px;line-height:2}
-
-/* === BOTH mode === */
-.both-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.both-card{
-  background:var(--inner-bg);border:1px solid var(--border);
-  border-radius:10px;padding:12px;
-  display:flex;flex-direction:column;gap:8px;
-}
-:root[data-theme="light"] .both-card{background:#f8fafc}
-.both-card.on{border-color:rgba(74,222,128,.4)}
-.both-card.off{border-color:rgba(239,68,68,.25)}
-.both-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.both-head .ed-ico{ font-size:20px; line-height:1; }
-.both-head .ed-name{
-  font-weight:700;font-size:13px;color:var(--accent-2);
-  font-family:'VT323',monospace;letter-spacing:.5px;
-}
-.both-head .status-badge{margin-inline-start:auto;font-size:10px;padding:3px 8px}
-.both-stat{display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11px}
-.both-stat .k{color:var(--muted);font-weight:700;font-size:10px;letter-spacing:.3px}
-.both-stat .v{color:var(--text);font-weight:700;direction:ltr;font-family:'VT323',monospace;font-size:13px}
-.both-stat .v.big{font-size:16px;color:var(--accent-2)}
-.both-motd{
-  background:var(--motd-bg);color:var(--motd-fg);
-  border:1px solid var(--border);
-  border-radius:6px;padding:8px 6px;margin-top:4px;
-  text-align:center;font-family:'VT323',monospace;
-  font-size:12px;line-height:1.6;white-space:pre-wrap;
-  word-break:break-word;min-height:32px;
-  direction:ltr;unicode-bidi:isolate;
-}
-.both-motd > bdi{ display:inline; }
-.both-err{
-  background:rgba(239,68,68,.05);
-  border:1px dashed rgba(239,68,68,.3);
-  border-radius:6px;padding:10px;text-align:center;font-size:11px;color:var(--muted);
-}
-:root[data-theme="light"] .both-err{
-  background:rgba(220,38,38,.04);
-  border-color:rgba(220,38,38,.25);
-}
-.both-err .code{
-  display:inline-block;margin-top:4px;
-  background:rgba(239,68,68,.15);color:#fca5a5;
-  padding:3px 8px;border-radius:4px;
-  font-family:'VT323',monospace;font-size:12px;direction:ltr;
-}
-:root[data-theme="light"] .both-err .code{background:rgba(220,38,38,.1);color:#b91c1c}
-
-/* === Theme toggle (FIX v3.8.1: smaller) === */
-.theme-toggle{
-  position:fixed;top:14px;left:14px;z-index:200;
-  width:32px;height:32px;
-  background:var(--card);
-  border:1px solid var(--border);
-  border-radius:50%;cursor:pointer;
-  display:flex;align-items:center;justify-content:center;
-  font-size:14px;color:var(--text);
-  box-shadow:0 2px 8px rgba(0,0,0,.15);
-  transition:.25s;
-  font-family:inherit;
-  padding:0;
-  line-height:1;
-}
-.theme-toggle:hover{
-  background:var(--card-2);
-  border-color:var(--accent);
-  transform:rotate(15deg);
-}
-.theme-toggle:active{transform:scale(.9)}
-:root[data-theme="light"] .theme-toggle{
-  background:#ffffff;
-  border-color:#d8dde5;
-  box-shadow:0 2px 8px rgba(0,0,0,.08);
-}
-:root[data-theme="light"] .theme-toggle:hover{background:#f5f7fa}
-
-@media(max-width:600px){
-  body{padding:12px 10px 32px}
-  .wrap{max-width:100%}
-  .row{grid-template-columns:1fr 1fr;gap:8px}
-  .row .full{grid-column:1/-1}
-  .host-line{font-size:15px;padding:7px 10px}
-  .host-line .ad{min-width:0}
-  .stats{grid-template-columns:1fr 1fr;gap:6px}
-  .st{
-    padding:10px 12px;
-    display:flex;flex-direction:row;align-items:baseline;
-    justify-content:space-between;gap:8px;
-  }
-  .st .lbl{font-size:9px;margin:0;flex-shrink:0}
-  .st .val{font-size:12px;text-align:left}
-  .st .val.mono{font-size:16px}
-  .players{padding:12px}
-  .players .ttl-row .cnt{font-size:18px}
-  .motd{font-size:15px;padding:14px 10px;min-height:44px;letter-spacing:.2px}
-  .actions{grid-template-columns:1fr 1fr;gap:6px}
-  .actions button{padding:11px 8px;font-size:11px}
-  .icon{width:64px;height:64px;font-size:32px}
-  .doc-url{font-size:11px}
-  .recent .chip{font-size:10px;padding:5px 8px}
-  .both-grid{grid-template-columns:1fr;gap:8px}
-  .theme-toggle{top:10px;left:10px;width:30px;height:30px;font-size:13px}
-  .spark-chart{height:70px}
-  .spark-btn{padding:3px 6px;font-size:8px}
-  .live-bar .left{gap:4px}
-  .live-custom{width:56px}
-  .spark-stats{gap:4px}
-  .spark-stat{padding:2px 6px;font-size:11px}
-  .spark-stat .v{font-size:12px}
-}
-@media(max-width:380px){
-  .stats{grid-template-columns:1fr}
-  .actions{grid-template-columns:1fr}
-  .row{grid-template-columns:1fr}
-  .spark-chart{height:60px}
-  .spark-stats{gap:3px}
-  .spark-stat{padding:1px 5px}
-  .spark-stat .k{display:none}
-}
-.tabs{display:flex;gap:6px;margin:0 0 14px;padding:4px;background:var(--card);border:1px solid var(--border);border-radius:10px}
-.tab{flex:1;font-family:inherit;font-size:13px;font-weight:700;padding:10px 8px;border:0;border-radius:7px;background:transparent;color:var(--muted);cursor:pointer;transition:background .2s,color .2s}
-.tab:hover{color:var(--text)}
-.tab.on{background:var(--accent);color:#0a1a0a}
-:root[data-theme="light"] .tab.on{color:#fff}
-.tabpanel[hidden]{display:none}
-.api h2{font-size:15px;font-weight:700;color:var(--accent);margin-bottom:10px}
-.api h3{font-size:12px;font-weight:700;color:var(--text);margin:16px 0 8px}
-.api p,.api li{font-size:12.5px;line-height:1.9;color:var(--muted)}
-.api p{margin:6px 0}
-.api ul{margin:6px 0;padding:0 18px 0 0}
-.api b{color:var(--text)}
-.api .intro{font-size:13px}
-.api code.i{direction:ltr;unicode-bidi:isolate;display:inline-block;font-family:'VT323',monospace;font-size:14px;padding:0 6px;border-radius:4px;background:var(--card-2);border:1px solid var(--border);color:var(--accent-2)}
-.endpoint{direction:ltr;display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0;padding:10px 12px;background:var(--card-2);border:1px solid var(--border);border-radius:8px;font-family:'VT323',monospace;font-size:16px;color:var(--text);word-break:break-all}
-.endpoint i{font-style:normal;color:var(--accent-2)}
-.endpoint .m{background:var(--accent);color:#0a1a0a;font-weight:700;font-size:12px;padding:2px 8px;border-radius:5px}
-:root[data-theme="light"] .endpoint .m{color:#fff}
-.toc{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
-.toc button{font-family:inherit;font-size:11px;font-weight:700;padding:6px 10px;border-radius:999px;border:1px solid var(--border);background:var(--card-2);color:var(--text);cursor:pointer}
-.toc button:hover{border-color:var(--accent);color:var(--accent)}
-.ptable{border:1px solid var(--border);border-radius:8px;overflow:hidden;margin:8px 0}
-.prow{display:flex;gap:12px;padding:9px 12px;font-size:12.5px;line-height:1.8;color:var(--muted);border-top:1px solid var(--border)}
-.prow:first-child{border-top:0}
-.prow>.n{flex:0 0 120px;direction:ltr;text-align:left;font-family:'VT323',monospace;font-size:15px;color:var(--text);word-break:break-word}
-.prow>.n em{display:block;font-family:inherit;font-style:normal;font-size:10px;font-weight:700;color:var(--danger)}
-.prow>.n em.opt{color:var(--muted-2)}
-.prow>div:last-child{flex:1;min-width:0}
-.codeblk{position:relative;margin:8px 0}
-.codeblk pre{direction:ltr;text-align:left;margin:0;padding:30px 12px 12px 12px;background:#0b0b0b;color:#d4d4d4;border:1px solid var(--border);border-radius:8px;overflow-x:auto;font-family:'VT323',monospace;font-size:14.5px;line-height:1.5;white-space:pre}
-:root[data-theme="light"] .codeblk pre{background:#f1f5f9;color:#1e293b}
-.codeblk .cc{position:absolute;top:6px;right:6px;z-index:1;font-family:inherit;font-size:10px;font-weight:700;padding:3px 8px;border-radius:5px;border:1px solid var(--border);background:var(--card);color:var(--muted);cursor:pointer}
-.codeblk .cc:hover{color:var(--accent);border-color:var(--accent)}
-.note{margin:8px 0;padding:10px 12px;border-radius:8px;font-size:12.5px;line-height:1.8;background:rgba(74,237,217,.08);border:1px solid rgba(74,237,217,.25);color:var(--text)}
-.note.warn{background:rgba(251,191,36,.08);border-color:rgba(251,191,36,.3)}
-.try{font-family:inherit;font-size:12px;font-weight:700;padding:7px 12px;margin:6px 0;border-radius:7px;border:1px solid var(--accent);background:transparent;color:var(--accent);cursor:pointer}
-.try:hover{background:var(--accent);color:#0a1a0a}
-:root[data-theme="light"] .try:hover{color:#fff}
-.tryout{margin:6px 0}
-.tryout .codeblk pre{max-height:320px;overflow:auto}
-.tryout img{max-width:100%;display:block;margin:6px 0}
-.docs-sub{font-size:12px;color:var(--muted);margin:14px 0 8px}
-@media(max-width:520px){.prow{flex-direction:column;gap:2px}.prow>.n{flex-basis:auto}}
-</style>
-</head>
-<body>
-
-<button class="theme-toggle" id="themeBtn" title="تغییر تم">🌙</button>
-
-<div class="wrap">
-
-<header class="hd">
-  <img class="logo" src="/icon.svg" alt="CraftStatus" width="72" height="72">
-  <h1>Craft<span>Status</span></h1>
-  <p>وضعیت سرور ماینکرفت — Java + Bedrock</p>
-</header>
-
-<nav class="tabs" role="tablist">
-  <button class="tab on" data-tab="check" role="tab" aria-selected="true">🔍 بررسی سرور</button>
-  <button class="tab" data-tab="api" role="tab" aria-selected="false">📘 مستندات API</button>
-</nav>
-
-<section id="tab-check" class="tabpanel">
-<main class="card">
-  <div class="row">
-    <div class="full">
-      <label>آدرس سرور</label>
-      <input id="host" type="text" value="play.hypixel.net" placeholder="play.example.com"
-        autocomplete="off" spellcheck="false" autocapitalize="off">
-    </div>
-    <div>
-      <label>پورت</label>
-      <input id="port" type="number" placeholder="auto" min="1" max="65535" inputmode="numeric">
-    </div>
-    <div>
-      <label>نسخه</label>
-      <select id="edition">
-        <option value="auto">AUTO</option>
-        <option value="java">JAVA</option>
-        <option value="bedrock">BEDROCK</option>
-        <option value="both">BOTH</option>
-      </select>
-    </div>
-  </div>
-
-  <div class="live-bar">
-    <div class="left">
-      <div class="live-toggle" id="liveBtn" title="خاموش/روشن کردن بروزرسانی خودکار">
-        <span class="dot"></span>
-        <span id="liveLabel">LIVE OFF</span>
-      </div>
-      <select class="live-interval" id="liveInterval" title="بازه‌های از پیش تعیین شده">
-        <option value="1">1s</option>
-        <option value="3">3s</option>
-        <option value="5">5s</option>
-        <option value="10" selected>10s</option>
-        <option value="15">15s</option>
-        <option value="30">30s</option>
-        <option value="60">1m</option>
-        <option value="300">5m</option>
-        <option value="custom">✎</option>
-      </select>
-      <input class="live-custom" id="liveCustom" type="number"
-        placeholder="sec" min="1" max="3600" inputmode="numeric"
-        style="display:none" title="ثانیه دلخواه (1-3600)">
-    </div>
-    <div class="right">
-      <div class="next-refresh" id="nextRefresh">⟳ —</div>
-    </div>
-  </div>
-
-  <button class="btn" id="go">
-    <span class="spin"></span>
-    <span>بررسی سرور</span>
-  </button>
-  <div class="recent" id="recent"></div>
-</main>
-
-<section id="out"></section>
-</section>
-
-<section id="tab-api" class="tabpanel api" hidden>
-
-<div class="card">
-  <h2>📘 مستندات CraftStatus API</h2>
-  <p class="intro">
-    یک API ساده‌ی <b>فقط-خواندنی (GET)</b> برای گرفتن وضعیت سرورهای ماینکرفت <b>Java</b> و <b>Bedrock</b>.
-    پاسخ‌ها <b>JSON</b> هستند (به‌جز badge که SVG است)، <b>کلید API لازم نیست</b> و
-    CORS به‌صورت پیش‌فرض برای همه‌ی دامنه‌ها باز است، پس از مرورگر هم مستقیم قابل استفاده است.
-  </p>
-  <div class="endpoint"><span class="m">BASE</span><span class="baseurl">https://YOUR-SITE</span></div>
-  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>curl "https://YOUR-SITE/api/status?host=play.hypixel.net"</pre></div>
-  <div class="toc">
-    <button data-goto="s-status">status</button>
-    <button data-goto="s-batch">batch</button>
-    <button data-goto="s-dns">dns</button>
-    <button data-goto="s-badge">badge</button>
-    <button data-goto="s-health">health / metrics</button>
-    <button data-goto="s-errors">خطاها</button>
-    <button data-goto="s-limits">محدودیت‌ها</button>
-    <button data-goto="s-examples">نمونه کد</button>
-    <button data-goto="s-self">نصب شخصی</button>
-  </div>
-</div>
-
-<div class="card" id="s-status">
-  <h2>◆ وضعیت سرور</h2>
-  <div class="endpoint"><span class="m">GET</span>/api/status?host=<i>HOST</i></div>
-  <p>مسیرهای میان‌بر: <code class="i">/api/status/java</code> <code class="i">/api/status/bedrock</code> (نسخه را از پیش تعیین می‌کنند).</p>
-
-  <h3>پارامترها</h3>
-  <div class="ptable">
-    <div class="prow"><div class="n">host<em>اجباری</em></div><div>آدرس سرور (دامنه یا IP). فرم‌های <code class="i">xcraft.ir:25565</code> و <code class="i">http://xcraft.ir/</code> هم پذیرفته می‌شوند.</div></div>
-    <div class="prow"><div class="n">port<em class="opt">اختیاری</em></div><div>۱ تا ۶۵۵۳۵. اگر ندهی پورت پیش‌فرض هر نسخه استفاده می‌شود: Java <code class="i">25565</code> و Bedrock <code class="i">19132</code>.</div></div>
-    <div class="prow"><div class="n">edition<em class="opt">اختیاری</em></div><div><code class="i">auto</code> (پیش‌فرض) · <code class="i">java</code> · <code class="i">bedrock</code> · <code class="i">both</code>. در حالت auto هر دو نسخه هم‌زمان چک می‌شوند و اولی که آنلاین باشد برمی‌گردد.</div></div>
-    <div class="prow"><div class="n">prefer<em class="opt">اختیاری</em></div><div>فقط برای auto: <code class="i">java</code> یا <code class="i">bedrock</code>. اگر <b>port</b> هم بدهی، فقط همان نسخه روی همان پورت چک می‌شود.</div></div>
-    <div class="prow"><div class="n">timeout<em class="opt">اختیاری</em></div><div>میلی‌ثانیه؛ بین ۱۰۰۰ تا ۱۰۰۰۰ (پیش‌فرض ۵۰۰۰).</div></div>
-    <div class="prow"><div class="n">refresh<em class="opt">اختیاری</em></div><div><code class="i">refresh=1</code> کش را دور می‌زند و چک تازه انجام می‌دهد.</div></div>
-  </div>
-  <button class="try" data-try="/api/status?host=play.hypixel.net&amp;edition=auto">▶ امتحان کن</button>
-  <div class="tryout"></div>
-
-  <h3>نمونه پاسخ — Java (آنلاین)</h3>
-  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>{
-  "success": true,
-  "online": true,
-  "edition": "java",
-  "host": "play.example.com",
-  "port": 25565,
-  "queried_host": "play.example.com",
-  "queried_port": null,
-  "srv": null,
-  "version": { "name": "Paper 1.21.4", "protocol": 769 },
-  "software": "Paper",
-  "motd": "Welcome to Example!",
-  "motd_raw": "§aWelcome to §lExample!",
-  "players": {
-    "online": 42,
-    "max": 100,
-    "sample": [{ "name": "Steve", "id": "069a79f4-..." }]
-  },
-  "ping": 48,
-  "latency": 48,
-  "favicon": "data:image/png;base64,...",
-  "checked_at": "2026-12-09T10:00:00.000Z"
-}</pre></div>
-  <ul>
-    <li><b>motd</b> متن ساده است و <b>motd_raw</b> همراه با کدهای رنگ ماینکرفت (<code class="i">§a</code> و …).</li>
-    <li><b>srv</b>: اگر دامنه رکورد <code class="i">_minecraft._tcp</code> داشته باشد، مقصد واقعی (target / port / priority / weight) اینجا می‌آید و <b>port</b> همان پورت SRV است.</li>
-    <li><b>ping</b> و <b>latency</b> هر دو میلی‌ثانیه‌اند.</li>
-    <li>پاسخ کش‌شده فیلد <code class="i">"cached": true</code> دارد. هدر <code class="i">X-Cache</code> مقدار <code class="i">HIT</code> · <code class="i">MISS</code> · <code class="i">BYPASS</code> می‌گیرد.</li>
-  </ul>
-
-  <h3>Bedrock</h3>
-  <p>مثل Java، ولی <b>version</b> یک رشته است و فیلدهای <b>protocol</b>، <b>gameType</b> و <b>serverId</b> دارد. <b>players.sample</b> و <b>favicon</b> همیشه <code class="i">null</code> هستند.</p>
-
-  <h3>سرور آفلاین</h3>
-  <div class="note warn">آفلاین بودن سرور خطای HTTP نیست: وضعیت <code class="i">200</code> با <code class="i">"online": false</code> برمی‌گردد. <b>success</b> یعنی «درخواست درست پردازش شد».</div>
-  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>{
-  "success": true,
-  "online": false,
-  "edition": "java",
-  "host": "play.example.com",
-  "port": 25565,
-  "ping": null,
-  "error": "CONNECTION_FAILED",
-  "checked_at": "2026-12-09T10:00:00.000Z"
-}</pre></div>
-
-  <h3>حالت‌های auto و both</h3>
-  <ul>
-    <li><b>auto</b>: همان ساختار Java یا Bedrock را برمی‌گرداند، به‌علاوه‌ی آرایه‌ی <b>attempts</b> (هر عضو: <code class="i">edition · online · error · ping</code>). اگر هیچ‌کدام آنلاین نباشد: <code class="i">edition: "auto"</code> و <b>error</b> برابر خطای نسخه‌ی اول (یا <code class="i">NO_EDITION_ONLINE</code>).</li>
-    <li><b>both</b>: ساختار <code class="i">{ edition: "both", java: {…}, bedrock: {…} }</code> به‌همراه نتیجه‌ی کلی.</li>
-  </ul>
-</div>
-
-<div class="card" id="s-batch">
-  <h2>◆ چک گروهی (Batch)</h2>
-  <div class="endpoint"><span class="m">GET</span>/api/status/batch?hosts=<i>a,b,c</i></div>
-  <div class="ptable">
-    <div class="prow"><div class="n">hosts<em>اجباری</em></div><div>فهرست با کاما، <b>حداکثر ۱۰ مورد</b>. هر مورد می‌تواند <code class="i">host:port</code> باشد.</div></div>
-    <div class="prow"><div class="n">edition<em class="opt">اختیاری</em></div><div><code class="i">auto</code> (پیش‌فرض) · <code class="i">java</code> · <code class="i">bedrock</code> · <code class="i">both</code></div></div>
-    <div class="prow"><div class="n">timeout<em class="opt">اختیاری</em></div><div>مثل <code class="i">/api/status</code></div></div>
-  </div>
-  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>{
-  "success": true,
-  "count": 2,
-  "edition": "auto",
-  "results": [ { …مثل /api/status… }, { … } ]
-}</pre></div>
-  <p>اگر یکی از موارد نامعتبر باشد، فقط همان عضو <code class="i">{ success: false, host, error }</code> می‌شود و بقیه عادی برمی‌گردند.</p>
-  <button class="try" data-try="/api/status/batch?hosts=play.hypixel.net,play.cubecraft.net">▶ امتحان کن</button>
-  <div class="tryout"></div>
-</div>
-
-<div class="card" id="s-dns">
-  <h2>◆ DNS / SRV</h2>
-  <div class="endpoint"><span class="m">GET</span>/api/dns?host=<i>HOST</i></div>
-  <p>رکورد <code class="i">_minecraft._tcp</code> و آدرس‌های A / AAAA دامنه را نشان می‌دهد؛ برای عیب‌یابی وقتی سرور پشت SRV است.</p>
-  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>{
-  "success": true,
-  "host": "play.example.com",
-  "srv": [{ "priority": 0, "weight": 5, "port": 25570, "target": "mc1.example.com" }],
-  "a": [],
-  "aaaa": [],
-  "errors": { "a": "ENODATA", "aaaa": "ENODATA" },
-  "srv_target_a": ["203.0.113.10"],
-  "best_srv": { "priority": 0, "weight": 5, "port": 25570, "target": "mc1.example.com" }
-}</pre></div>
-  <p>اگر رکورد SRV وجود نداشته باشد <b>srv</b> برابر <code class="i">[]</code> یا <code class="i">null</code> است و علت در <b>errors</b> می‌آید.</p>
-  <button class="try" data-try="/api/dns?host=play.hypixel.net">▶ امتحان کن</button>
-  <div class="tryout"></div>
-</div>
-
-<div class="card" id="s-badge">
-  <h2>◆ Badge (تصویر SVG)</h2>
-  <div class="endpoint"><span class="m">GET</span>/api/badge?host=<i>HOST</i></div>
-  <p>یک نشان کوچک با وضعیت و تعداد بازیکنان؛ برای README، دیسکورد، تالار گفتگو یا سایت.</p>
-  <div class="ptable">
-    <div class="prow"><div class="n">host<em>اجباری</em></div><div>آدرس سرور</div></div>
-    <div class="prow"><div class="n">port · edition · timeout<em class="opt">اختیاری</em></div><div>مثل <code class="i">/api/status</code> (edition فقط <code class="i">auto</code> · <code class="i">java</code> · <code class="i">bedrock</code>)</div></div>
-    <div class="prow"><div class="n">label<em class="opt">اختیاری</em></div><div>متن سمت چپ نشان (حداکثر ۳۲ حرف؛ حروف، عدد، فاصله و <code class="i">. _ : @ -</code>). پیش‌فرض: خود آدرس.</div></div>
-  </div>
-  <ul>
-    <li>🟢 سبز: آنلاین، مثلاً <code class="i">52/1000</code> · 🔴 قرمز: <code class="i">offline</code> · ⚪ خاکستری: <code class="i">invalid host</code> / <code class="i">invalid port</code> / <code class="i">blocked</code> (آدرس داخلی).</li>
-    <li>مرورگرها تصویر را کوتاه‌مدت کش می‌کنند (هم‌اندازه‌ی TTL کش سرور).</li>
-  </ul>
-  <h3>نمونه استفاده</h3>
-  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>Markdown:
-![Server](https://YOUR-SITE/api/badge?host=play.example.com&amp;label=My%20Server)
-
-HTML:
-&lt;img src="https://YOUR-SITE/api/badge?host=play.example.com" alt="status"&gt;
-
-BBCode:
-[img]https://YOUR-SITE/api/badge?host=play.example.com[/img]</pre></div>
-  <button class="try" data-try="/api/badge?host=play.hypixel.net">▶ نمایش نمونه</button>
-  <div class="tryout"></div>
-</div>
-
-<div class="card" id="s-health">
-  <h2>◆ Health و Metrics</h2>
-  <div class="endpoint"><span class="m">GET</span>/api/health</div>
-  <p>برای مانیتورینگ (مثل UptimeRobot)؛ متد <code class="i">HEAD</code> هم برای <code class="i">/</code> و <code class="i">/api/health</code> پذیرفته می‌شود.</p>
-  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>{ "success": true, "status": "ok", "uptime": 3600, "timestamp": "…",
-  "version": "3.10.0", "cache_size": 12, "srv_cache_size": 3, "cache_ttl_ms": 15000 }</pre></div>
-  <button class="try" data-try="/api/health">▶ امتحان کن</button>
-  <div class="tryout"></div>
-  <div class="endpoint"><span class="m">GET</span>/api/metrics</div>
-  <p>آمار درخواست‌ها (کل، status، batch، dns، rate-limit شده)، تفکیک بر اساس edition، وضعیت کش و rate limiter.</p>
-</div>
-
-<div class="card" id="s-errors">
-  <h2>◆ خطاها</h2>
-  <h3>کدهای HTTP</h3>
-  <div class="ptable">
-    <div class="prow"><div class="n">400</div><div>ورودی نامعتبر (host، port، edition، hosts) یا آدرس داخلی (<code class="i">code: "PRIVATE_ADDRESS"</code>). بدنه: <code class="i">{ success: false, error: "…" }</code></div></div>
-    <div class="prow"><div class="n">404</div><div>مسیر وجود ندارد.</div></div>
-    <div class="prow"><div class="n">405</div><div>فقط GET (و HEAD برای <code class="i">/</code> و health) مجاز است.</div></div>
-    <div class="prow"><div class="n">429</div><div>درخواست زیاد. هدر <code class="i">Retry-After</code> و فیلد <code class="i">retry_after</code> (ثانیه) را ببین.</div></div>
-    <div class="prow"><div class="n">500</div><div>خطای داخلی (نادر).</div></div>
-  </div>
-  <h3>مقادیر فیلد <code class="i">error</code> در پاسخ آفلاین</h3>
-  <div class="ptable">
-    <div class="prow"><div class="n">DNS_LOOKUP_FAILED</div><div>دامنه resolve نشد.</div></div>
-    <div class="prow"><div class="n">DNS_TIMEOUT</div><div>پاسخ DNS به‌موقع نرسید.</div></div>
-    <div class="prow"><div class="n">PRIVATE_ADDRESS</div><div>آدرس به شبکه‌ی داخلی/رزرو اشاره می‌کند و به‌دلیل امنیتی بلاک شده.</div></div>
-    <div class="prow"><div class="n">CONNECTION_FAILED</div><div>اتصال برقرار نشد (سرور خاموش یا پورت بسته).</div></div>
-    <div class="prow"><div class="n">CONNECTION_CLOSED</div><div>سرور اتصال را بدون پاسخ کامل بست.</div></div>
-    <div class="prow"><div class="n">TIMEOUT</div><div>سرور در مهلت <b>timeout</b> پاسخ نداد.</div></div>
-    <div class="prow"><div class="n">INVALID_JSON · BAD_STATUS</div><div>پاسخ Java قابل‌فهم نبود.</div></div>
-    <div class="prow"><div class="n">RESPONSE_TOO_LARGE</div><div>پاسخ Java بزرگ‌تر از ۱ مگابایت.</div></div>
-    <div class="prow"><div class="n">SOCKET_ERROR · SEND_FAILED · PARSE_ERROR</div><div>خطای شبکه یا پاسخ نامعتبر در پروتکل Bedrock (UDP).</div></div>
-    <div class="prow"><div class="n">REQUEST_FAILED</div><div>ساخت درخواست ممکن نشد.</div></div>
-    <div class="prow"><div class="n">NO_EDITION_ONLINE</div><div>در حالت auto هیچ‌کدام از Java و Bedrock آنلاین نبودند.</div></div>
-    <div class="prow"><div class="n">CHECK_FAILED</div><div>خطای غیرمنتظره هنگام چک.</div></div>
-  </div>
-</div>
-
-<div class="card" id="s-limits">
-  <h2>◆ محدودیت‌ها و رفتار</h2>
-  <ul>
-    <li><b>Rate limit:</b> ۱۲۰ درخواست در دقیقه برای هر IP.</li>
-    <li><b>کش:</b> نتیجه‌ی هر سرور ۱۵ ثانیه نگه داشته می‌شود (در نصب شخصی با <code class="i">CACHE_TTL</code> قابل تغییر). برای چک تازه: <code class="i">refresh=1</code>.</li>
-    <li><b>Timeout:</b> ۱ تا ۱۰ ثانیه (پیش‌فرض ۵). <b>Batch:</b> حداکثر ۱۰ سرور.</li>
-    <li><b>SRV:</b> برای Java، رکورد <code class="i">_minecraft._tcp</code> خودکار بررسی می‌شود (نتیجه ۵ دقیقه کش می‌شود).</li>
-    <li><b>امنیت:</b> آدرس‌های داخلی (localhost، 127.x، 10.x، 192.168.x، 172.16–31.x، link-local، IPv6 داخلی و …) بلاک می‌شوند و آدرس بعد از resolve هم دوباره بررسی می‌شود.</li>
-  </ul>
-</div>
-
-<div class="card" id="s-examples">
-  <h2>◆ نمونه کد</h2>
-  <h3>JavaScript</h3>
-  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>const r = await fetch("https://YOUR-SITE/api/status?host=play.hypixel.net");
-const s = await r.json();
-if (s.online) console.log(s.players.online + "/" + s.players.max, s.ping + "ms");
-else console.log("offline:", s.error);</pre></div>
-  <h3>Python</h3>
-  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>import requests
-s = requests.get("https://YOUR-SITE/api/status",
-                 params={"host": "play.hypixel.net"}, timeout=15).json()
-print(s["players"]["online"] if s["online"] else s["error"])</pre></div>
-  <h3>curl</h3>
-  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>curl "https://YOUR-SITE/api/status?host=geo.example.net&amp;edition=bedrock"
-curl "https://YOUR-SITE/api/status/batch?hosts=a.example.com,b.example.com:25570"</pre></div>
-</div>
-
-<div class="card" id="s-self">
-  <h2>◆ نصب شخصی (Termux / سرور)</h2>
-  <p>فقط به Node.js نسخه‌ی ۱۸ یا بالاتر نیاز دارد و پکیجی نصب نمی‌شود: <code class="i">node server.js</code></p>
-  <div class="ptable">
-    <div class="prow"><div class="n">PORT</div><div>پورت اجرا (پیش‌فرض <code class="i">3000</code>)</div></div>
-    <div class="prow"><div class="n">BIND</div><div>آدرس گوش‌دادن (پیش‌فرض <code class="i">0.0.0.0</code>؛ برای فقط-محلی <code class="i">127.0.0.1</code>)</div></div>
-    <div class="prow"><div class="n">ALLOW_ORIGIN</div><div>مقدار CORS (پیش‌فرض <code class="i">*</code>)</div></div>
-    <div class="prow"><div class="n">CACHE_TTL</div><div>مدت کش به میلی‌ثانیه (پیش‌فرض <code class="i">15000</code>)</div></div>
-    <div class="prow"><div class="n">TRUST_PROXY</div><div><code class="i">1</code> وقتی پشت reverse proxy (مثل Render) هستی تا IP واقعی کاربر برای rate limit خوانده شود.</div></div>
-    <div class="prow"><div class="n">TRUST_PROXY_HOPS</div><div>اختیاری: تعداد proxyهای مورد اعتماد؛ IP از انتهای <code class="i">X-Forwarded-For</code> خوانده می‌شود تا قابل جعل نباشد.</div></div>
-    <div class="prow"><div class="n">DNS_SERVERS</div><div>اختیاری: <code class="i">1.1.1.1,8.8.8.8</code> — برای Termux/اندروید اگر resolver سیستم SRV را جواب ندهد.</div></div>
-  </div>
-  <div class="codeblk"><button class="cc" data-cc>کپی</button><pre>PORT=8080 BIND=127.0.0.1 DNS_SERVERS=1.1.1.1,8.8.8.8 node server.js</pre></div>
-</div>
-
-</section>
-
-<footer class="ft">CraftStatus v${VERSION} — Zero-Dependency</footer>
-</div>
-
-<div class="toast" id="toast"></div>
-
-<script>
-"use strict";
-var $ = function(id){ return document.getElementById(id); };
-var RECENT_KEY = "mcst_recent_v6";
-var RECENT_MAX = 6;
-var PING_KEY = "mcst_pings_v1";
-var PING_MAX = 180;
-var SPARK_KEY = "mcst_spark_v1";
-
-var OBF_RUNES = ["█","▓","▒","░","◼","◻"];
-var obfCache = new Map();
-
-function escapeHtml(v){
-  return String(v == null ? "" : v).replace(/&/g,"&amp;").replace(/</g,"&lt;")
-    .replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#039;");
-}
-
-var MC_COLORS = {
-  "0":"#000000","1":"#0000AA","2":"#00AA00","3":"#00AAAA",
-  "4":"#AA0000","5":"#AA00AA","6":"#FFAA00","7":"#AAAAAA",
-  "8":"#555555","9":"#5555FF","a":"#55FF55","b":"#55FFFF",
-  "c":"#FF5555","d":"#FF55FF","e":"#FFFF55","f":"#FFFFFF"
-};
-var MC_ADJUST = {
-  "0":"#888888","1":"#5c8cff","2":"#44cc44","3":"#44dddd",
-  "4":"#ff5555","5":"#dd66ff","6":"#ffcc44","8":"#aaaaaa","9":"#7777ff"
-};
-
-function adjustColor(hex){
-  for(var k in MC_COLORS){
-    if(MC_COLORS[k].toLowerCase() === hex.toLowerCase()){
-      return MC_ADJUST[k] || hex;
-    }
-  }
-  return hex;
-}
-
-function hex2rgb(h){
-  var m = /^#?([a-f\\d]{2})([a-f\\d]{2})([a-f\\d]{2})$/i.exec(h);
-  return m ? {r:parseInt(m[1],16),g:parseInt(m[2],16),b:parseInt(m[3],16)} : null;
-}
-
-function renderGradient(text, h1, h2){
-  var c1 = hex2rgb(h1), c2 = hex2rgb(h2);
-  if(!c1 || !c2) return escapeHtml(text);
-  var out = "", len = text.length;
-  for(var i = 0; i < len; i++){
-    var t = len > 1 ? i / (len - 1) : 0;
-    var r = Math.round(c1.r + (c2.r - c1.r) * t);
-    var g = Math.round(c1.g + (c2.g - c1.g) * t);
-    var b = Math.round(c1.b + (c2.b - c1.b) * t);
-    out += '<span style="color:rgb('+r+','+g+','+b+')">' + escapeHtml(text[i]) + '</span>';
-  }
-  return out;
-}
-
-function renderStyleCodes(str){
-  var parts = str.split(/(\\u00A7(?:#[0-9a-fA-F]{6}|[0-9a-fk-orA-FK-OR]))/);
-  var out = "";
-  var color = null, bold = false, italic = false,
-      underline = false, strike = false, obf = false;
-
-  for(var i = 0; i < parts.length; i++){
-    var part = parts[i];
-    if(!part) continue;
-
-    if(part.length >= 2 && part.charCodeAt(0) === 0xA7){
-      var body = part.slice(1);
-      if(body.charAt(0) === "#" && body.length === 7){
-        color = body; bold = italic = underline = strike = obf = false;
-        continue;
-      }
-      var c = body.charAt(0).toLowerCase();
-      if(MC_COLORS[c]){
-        color = adjustColor(MC_COLORS[c]);
-        bold = italic = underline = strike = obf = false;
-        continue;
-      }
-      if(c === "l"){ bold = true; continue; }
-      if(c === "o"){ italic = true; continue; }
-      if(c === "n"){ underline = true; continue; }
-      if(c === "m"){ strike = true; continue; }
-      if(c === "k"){ obf = true; continue; }
-      if(c === "r"){ color = null; bold = italic = underline = strike = obf = false; continue; }
-      continue;
-    }
-
-    var text = part;
-    if(obf){
-      var key = text;
-      var cached = obfCache.get(key);
-      if(!cached){
-        cached = text.replace(/[^\\s]/g, function(){
-          return OBF_RUNES[Math.floor(Math.random()*OBF_RUNES.length)];
-        });
-        if(obfCache.size > 500) obfCache.clear();
-        obfCache.set(key, cached);
-      }
-      text = cached;
-    }
-
-    var safe = escapeHtml(text);
-    var st = "";
-    if(color)     st += "color:" + color + ";";
-    if(bold)      st += "font-weight:900;";
-    if(italic)    st += "font-style:italic;";
-    if(underline && strike) st += "text-decoration:underline line-through;";
-    else if(underline) st += "text-decoration:underline;";
-    else if(strike)    st += "text-decoration:line-through;";
-    out += st ? '<span style="'+st+'">'+safe+'</span>' : safe;
-  }
-  return out;
-}
-
-function renderMOTD(raw){
-  if(raw == null) return "";
-  var str = String(raw);
-  if(!str) return "";
-
-  str = str.replace(/&x((?:&[0-9a-fA-F]){6})/gi, function(_, h){
-    return "\\u00A7#" + h.replace(/&/g, "");
-  });
-  str = str.replace(/\\u00A7x((?:\\u00A7[0-9a-fA-F]){6})/g, function(_, h){
-    return "\\u00A7#" + h.replace(/\\u00A7/g, "");
-  });
-  str = str.replace(/&([0-9a-fk-orA-FK-OR])/g, "\\u00A7$1");
-
-  // سرورها برای وسط‌چین کردن در کلاینت ماینکرفت از space اول/آخر خط استفاده می‌کنند؛
-  // اینجا با text-align:center وسط‌چین می‌شود، پس این فاصله‌ها را (بدون حذف کدهای رنگ) حذف می‌کنیم.
-  var codeRun = "(?:\\\\s|\\u00A7[0-9a-fk-orA-FK-OR]|\\u00A7#[0-9a-fA-F]{6})+";
-  var lead = new RegExp("^" + codeRun), trail = new RegExp(codeRun + "$");
-  var stripWs = function(m){ return m.replace(/\\s+/g, ""); };
-  str = str.split("\\n").map(function(line){
-    return line.replace(lead, stripWs).replace(trail, stripWs);
-  }).join("\\n");
-
-  var gp = /%gradient(?:#([0-9a-fA-F]{6}))?(?:#([0-9a-fA-F]{6}))?%(.*?)(?:%gradient%|$)/g;
-  var out = "", last = 0, m;
-  while((m = gp.exec(str)) !== null){
-    if(m.index > last) out += renderStyleCodes(str.slice(last, m.index));
-    out += renderGradient(m[3], m[1], m[2]);
-    last = gp.lastIndex;
-  }
-  if(last < str.length) out += renderStyleCodes(str.slice(last));
-  return out;
-}
-
-var tTimer;
-function toast(msg){
-  var t = $("toast");
-  t.textContent = msg; t.classList.add("on");
-  clearTimeout(tTimer);
-  tTimer = setTimeout(function(){ t.classList.remove("on"); }, 1800);
-}
-
-function copy(text){
-  if(!text) return;
-  var done = function(){ toast("کپی شد ✓"); };
-  if(navigator.clipboard && window.isSecureContext){
-    navigator.clipboard.writeText(text).then(done).catch(function(){ fallbackCopy(text, done); });
-  } else { fallbackCopy(text, done); }
-}
-function fallbackCopy(text, cb){
-  var ta = document.createElement("textarea");
-  ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
-  document.body.appendChild(ta); ta.select();
-  try { document.execCommand("copy"); cb && cb(); } catch(_) {}
-  document.body.removeChild(ta);
-}
-
-// ============ THEME ============
-var THEME_KEY = "mcst_theme_v1";
-function applyTheme(theme){
-  document.documentElement.setAttribute("data-theme", theme);
-  var btn = $("themeBtn");
-  if(btn) btn.textContent = theme === "light" ? "☀️" : "🌙";
-  var meta = document.querySelector('meta[name="theme-color"]');
-  if(meta) meta.setAttribute("content", theme === "light" ? "#eef1f5" : "#0f0f0f");
-}
-(function initTheme(){
-  var saved = null;
-  try { saved = localStorage.getItem(THEME_KEY); } catch(_){}
-  if(saved !== "light" && saved !== "dark"){
-    saved = "dark";
-    try { if(window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) saved = "light"; } catch(_){}
-  }
-  applyTheme(saved);
-})();
-
-// ============ SPARK PREFERENCES ============
-function loadSparkPrefs(){
-  var prefs = { mode: "line", smooth: false, grid: true, window: 30 };
+// ------------------------------------------------------------------
+// صفحه‌ی وب: public/index.html + style.css + app.js
+// فقط همین سه فایل با نام ثابت خوانده می‌شوند (path traversal ممکن نیست).
+// ------------------------------------------------------------------
+const PUBLIC_DIR = nodePath.join(__dirname, "public");
+let LANDING_HTML = null;
+const PUBLIC_FILES = {};
+
+function loadPublic() {
+  const read = (name) => fs.readFileSync(nodePath.join(PUBLIC_DIR, name), "utf8").split("__VERSION__").join(VERSION);
   try {
-    var raw = JSON.parse(localStorage.getItem(SPARK_KEY) || "null");
-    if(raw && typeof raw === "object"){
-      if(["line","area","bars"].indexOf(raw.mode) !== -1) prefs.mode = raw.mode;
-      prefs.smooth = !!raw.smooth;
-      prefs.grid = !!raw.grid;
-      if([15,30,60,120,180].indexOf(raw.window) !== -1) prefs.window = raw.window;
-    }
-  } catch(_){}
-  return prefs;
-}
-function saveSparkPrefs(p){
-  try { localStorage.setItem(SPARK_KEY, JSON.stringify(p)); } catch(_){}
-}
-var sparkPrefs = loadSparkPrefs();
-
-// ============ PING HISTORY ============
-function pingKey(host, port, edition){
-  return (host||"").toLowerCase() + "|" + (port||"auto") + "|" + (edition||"auto");
-}
-function loadPings(){
-  try { return JSON.parse(localStorage.getItem(PING_KEY) || "{}"); }
-  catch(_){ return {}; }
-}
-function savePings(obj){
-  try { localStorage.setItem(PING_KEY, JSON.stringify(obj)); } catch(_){}
-}
-function pushPing(host, port, edition, ping){
-  if(ping == null || !isFinite(ping)) return;
-  var key = pingKey(host, port, edition);
-  var all = loadPings();
-  var arr = Array.isArray(all[key]) ? all[key] : [];
-  arr.push({ t: Date.now(), v: Math.round(ping) });
-  if(arr.length > PING_MAX) arr = arr.slice(arr.length - PING_MAX);
-  all[key] = arr;
-  savePings(all);
-}
-function getPings(host, port, edition, max){
-  var all = loadPings();
-  var arr = all[pingKey(host, port, edition)];
-  if(!Array.isArray(arr)) return [];
-  if(max && arr.length > max) return arr.slice(arr.length - max);
-  return arr;
-}
-
-// ============ SPARKLINE ============
-function fmtTime(ms){
-  var d = new Date(ms);
-  var hh = String(d.getHours()).padStart(2, "0");
-  var mm = String(d.getMinutes()).padStart(2, "0");
-  var ss = String(d.getSeconds()).padStart(2, "0");
-  return hh + ":" + mm + ":" + ss;
-}
-
-function downsamplePings(arr){
-  var MAX_POINTS = 40;
-  if(arr.length <= MAX_POINTS) return arr;
-  var step = arr.length / MAX_POINTS;
-  var sampled = [];
-  for(var s = 0; s < MAX_POINTS; s++){
-    var startIdx = Math.floor(s * step);
-    var endIdx = Math.max(startIdx + 1, Math.min(arr.length, Math.floor((s + 1) * step)));
-    var sum = 0, cnt = 0;
-    for(var k = startIdx; k < endIdx; k++){ sum += arr[k].v; cnt++; }
-    var avgBucket = cnt > 0 ? Math.round(sum / cnt) : 0;
-    var midIdx = Math.min(arr.length - 1, Math.floor((startIdx + endIdx) / 2));
-    sampled.push({ t: arr[midIdx].t, v: avgBucket });
-  }
-  return sampled;
-}
-
-function renderSparkline(host, port, edition, currentPing, flash){
-  var p = sparkPrefs;
-  var arr = getPings(host, port, edition, p.window);
-  var wrapCls = "spark-wrap" + (flash ? " flash" : "");
-  var wrapAttrs = ' data-host="'+escapeHtml(host)+'" data-port="'+escapeHtml(port==null?"":port)+'" data-ed="'+escapeHtml(edition)+'"';
-
-  var toolbar =
-    '<div class="spark-controls">' +
-      '<button class="spark-btn'+(p.mode==="line"?" on":"")+'" data-spark="mode" data-value="line">LINE</button>' +
-      '<button class="spark-btn'+(p.mode==="area"?" on":"")+'" data-spark="mode" data-value="area">AREA</button>' +
-      '<button class="spark-btn'+(p.mode==="bars"?" on":"")+'" data-spark="mode" data-value="bars">BARS</button>' +
-      '<button class="spark-btn'+(p.smooth?" on":"")+'" data-spark="toggle" data-key="smooth" title="نرم">∿</button>' +
-      '<button class="spark-btn'+(p.grid?" on":"")+'" data-spark="toggle" data-key="grid" title="شبکه">▦</button>' +
-      '<button class="spark-btn" data-spark="window" title="تعداد نمونه">' + p.window + '</button>' +
-    '</div>';
-
-  if(!arr.length){
-    return '<div class="'+wrapCls+'"'+wrapAttrs+'>' +
-      '<div class="spark-head">' +
-        '<span class="spark-title">📈 PING HISTORY</span>' +
-        toolbar +
-      '</div>' +
-      '<div class="spark-empty">داده‌ای برای نمایش نیست — اولین چک را انجام بده</div>' +
-      '</div>';
-  }
-
-  var sampled = downsamplePings(arr);
-
-  var values = sampled.map(function(x){ return x.v; });
-  var min = Math.min.apply(null, values);
-  var max = Math.max.apply(null, values);
-  var avg = values.reduce(function(a,b){ return a+b; }, 0) / values.length;
-  var last = values[values.length - 1];
-
-  var realMax = max;   // مقدار واقعی برای نمایش؛ max فقط برای مقیاس محور تغییر می‌کند
-  if(max === min){ max = min + 10; }
-  var pad = (max - min) * 0.25 || 5;
-  var lo = Math.max(0, min - pad);
-  var hi = max + pad;
-
-  var W = 320, H = 80, P = 10;
-  var innerH = H - 2 * P;
-  var stepX = values.length > 1 ? (W - 2*P) / (values.length - 1) : 0;
-
-  function xAt(i){ return P + i * stepX; }
-  function yAt(v){
-    var t = (v - lo) / (hi - lo);
-    return (H - P) - t * innerH;
-  }
-
-  // Build path
-  var pathD = "";
-  if(p.smooth && values.length > 2){
-    pathD = "M" + xAt(0).toFixed(2) + " " + yAt(values[0]).toFixed(2);
-    for(var i = 0; i < values.length - 1; i++){
-      var x0 = xAt(i),     y0 = yAt(values[i]);
-      var x1 = xAt(i + 1), y1 = yAt(values[i + 1]);
-      var cx = (x0 + x1) / 2;
-      pathD += " C" + cx.toFixed(2) + " " + y0.toFixed(2) +
-               ", " + cx.toFixed(2) + " " + y1.toFixed(2) +
-               ", " + x1.toFixed(2) + " " + y1.toFixed(2);
-    }
-  } else {
-    for(var j = 0; j < values.length; j++){
-      pathD += (j === 0 ? "M" : " L") + xAt(j).toFixed(2) + " " + yAt(values[j]).toFixed(2);
-    }
-  }
-
-  var areaD = pathD + " L" + xAt(values.length - 1).toFixed(2) + " " + (H - P) +
-              " L" + xAt(0).toFixed(2) + " " + (H - P) + " Z";
-
-  var curCls = last < 80 ? "good" : last < 200 ? "warn" : "bad";
-  var curColor = curCls === "good" ? "var(--accent)" :
-                 curCls === "warn" ? "var(--warn)" :
-                 "var(--danger)";
-
-  // Grid
-  var gridSvg = "";
-  if(p.grid){
-    var levels = [0.25, 0.5, 0.75];
-    for(var gi = 0; gi < levels.length; gi++){
-      var yg = P + innerH * levels[gi];
-      gridSvg += '<line x1="'+P+'" y1="'+yg.toFixed(2)+'" x2="'+(W-P)+'" y2="'+yg.toFixed(2)+'" class="spark-grid-line"/>';
-    }
-  }
-
-  // Average line
-  var avgY = yAt(avg);
-  gridSvg += '<line x1="'+P+'" y1="'+avgY.toFixed(2)+'" x2="'+(W-P)+'" y2="'+avgY.toFixed(2)+
-    '" stroke="var(--accent-2)" stroke-width="1" stroke-dasharray="4 3" opacity=".6"/>';
-
-  // Chart
-  var gradId = "spkGrad_" + Math.random().toString(36).slice(2, 9);
-  var chart = "";
-  if(p.mode === "bars"){
-    var barW = values.length > 0 ? Math.max(2, (W - 2*P) / values.length - 1.5) : 4;
-    for(var bi = 0; bi < values.length; bi++){
-      var xb = xAt(bi) - barW / 2;
-      var yb = yAt(values[bi]);
-      var hb = (H - P) - yb;
-      var col = values[bi] < 80 ? "var(--accent)" : values[bi] < 200 ? "var(--warn)" : "var(--danger)";
-      chart += '<rect x="'+xb.toFixed(2)+'" y="'+yb.toFixed(2)+
-               '" width="'+barW.toFixed(2)+'" height="'+hb.toFixed(2)+
-               '" rx="1" fill="'+col+'" opacity="0.85"/>';
-    }
-  } else if(p.mode === "area"){
-    chart =
-      '<defs>' +
-        '<linearGradient id="'+gradId+'" x1="0" y1="0" x2="0" y2="1">' +
-          '<stop offset="0%" stop-color="currentColor" stop-opacity="0.5"/>' +
-          '<stop offset="100%" stop-color="currentColor" stop-opacity="0.05"/>' +
-        '</linearGradient>' +
-      '</defs>' +
-      '<path d="'+areaD+'" fill="url(#'+gradId+')"/>' +
-      '<path d="'+pathD+'" fill="none" stroke="currentColor" stroke-width="2.2" ' +
-        'stroke-linejoin="round" stroke-linecap="round"/>';
-  } else {
-    chart =
-      '<path d="'+pathD+'" fill="none" stroke="currentColor" stroke-width="2.2" ' +
-        'stroke-linejoin="round" stroke-linecap="round"/>';
-  }
-
-  // Dots on key points
-  var dots = "";
-  if(p.mode !== "bars"){
-    var peaks = [];
-    for(var pi = 0; pi < values.length; pi++) peaks.push({ i: pi, v: values[pi] });
-    peaks.sort(function(a,b){ return b.v - a.v; });
-    var topPeaks = peaks.slice(0, Math.min(2, peaks.length));
-    var botPeaks = peaks.slice(-Math.min(2, peaks.length));
-
-    var marked = {};
-    for(var mi = 0; mi < topPeaks.length; mi++) marked[topPeaks[mi].i] = "high";
-    for(var ni = 0; ni < botPeaks.length; ni++) marked[botPeaks[ni].i] = "low";
-    marked[values.length - 1] = "last";
-
-    for(var key in marked){
-      var ki = parseInt(key, 10);
-      var kind = marked[key];
-      var kr = kind === "last" ? 3.2 : 2.4;
-      var kop = kind === "last" ? 1 : 0.7;
-      var kfill = kind === "last" ? "currentColor" :
-                  kind === "high" ? "var(--danger)" : "var(--accent)";
-      dots += '<circle cx="'+xAt(ki).toFixed(2)+'" cy="'+yAt(values[ki]).toFixed(2)+
-              '" r="'+kr+'" fill="'+kfill+'" opacity="'+kop+'"/>';
-    }
-  }
-
-  var firstT = sampled[0] && sampled[0].t ? fmtTime(sampled[0].t) : "—";
-  var lastT  = sampled[sampled.length-1] && sampled[sampled.length-1].t ? fmtTime(sampled[sampled.length-1].t) : "—";
-
-  var stats =
-    '<div class="spark-stats">' +
-      '<span class="spark-stat good"><span class="k">min</span><span class="v">'+min+'ms</span></span>' +
-      '<span class="spark-stat avg"><span class="k">avg</span><span class="v">'+Math.round(avg)+'ms</span></span>' +
-      '<span class="spark-stat warn"><span class="k">max</span><span class="v">'+realMax+'ms</span></span>' +
-      '<span class="spark-stat"><span class="k">now</span><span class="v" style="color:'+curColor+'">'+last+'ms</span></span>' +
-      '<span class="spark-stat"><span class="k">n</span><span class="v">'+arr.length+'</span></span>' +
-    '</div>';
-
-  var chartBlock =
-    '<div class="spark-chart" data-spark-chart="1" data-host="'+escapeHtml(host)+'" data-port="'+escapeHtml(port||"")+'" data-ed="'+escapeHtml(edition)+'">' +
-      '<svg viewBox="0 0 '+W+' '+H+'" preserveAspectRatio="none" style="color:'+curColor+'" data-spark-svg="1">' +
-        gridSvg +
-        chart +
-        dots +
-      '</svg>' +
-      '<div class="spark-tooltip" id="sparkTip"></div>' +
-    '</div>';
-
-  var legend =
-    '<div class="spark-legend">' +
-      '<span>' + firstT + ' → ' + lastT + '</span>' +
-      '<span class="dots">' +
-        '<span class="leg"><span class="dot-l good"></span> &lt;80</span>' +
-        '<span class="leg"><span class="dot-l avg"></span> avg</span>' +
-        '<span class="leg"><span class="dot-l bad"></span> &gt;200</span>' +
-      '</span>' +
-      '<span>' + Math.round(lo) + '–' + Math.round(hi) + 'ms</span>' +
-    '</div>';
-
-  return '<div class="'+wrapCls+'"'+wrapAttrs+'>' +
-    '<div class="spark-head">' +
-      '<span class="spark-title">📈 PING HISTORY <span class="count">'+arr.length+'</span></span>' +
-      toolbar +
-    '</div>' +
-    stats +
-    chartBlock +
-    legend +
-    '</div>';
-}
-
-// ============ SPARK TOOLTIP ============
-document.addEventListener("mousemove", function(e){
-  var chart = e.target.closest("[data-spark-chart]");
-  if(!chart){ hideSparkTooltip(); return; }
-  handleSparkHover(chart, e.clientX, e.clientY);
-});
-document.addEventListener("touchmove", function(e){
-  var chart = e.target.closest("[data-spark-chart]");
-  if(!chart){ hideSparkTooltip(); return; }
-  var t = e.touches && e.touches[0];
-  if(!t) return;
-  handleSparkHover(chart, t.clientX, t.clientY);
-}, { passive: true });
-document.addEventListener("mouseleave", hideSparkTooltip);
-document.addEventListener("touchend", hideSparkTooltip);
-
-function hideSparkTooltip(){
-  var tip = $("sparkTip");
-  if(tip) tip.classList.remove("on");
-}
-
-function handleSparkHover(chartEl, clientX, clientY){
-  var host = chartEl.getAttribute("data-host");
-  var port = chartEl.getAttribute("data-port");
-  var ed = chartEl.getAttribute("data-ed");
-  var arr = downsamplePings(getPings(host, port, ed, sparkPrefs.window));
-  if(!arr.length) return;
-
-  var svg = chartEl.querySelector("svg");
-  var tip = chartEl.querySelector(".spark-tooltip");
-  if(!svg || !tip) return;
-
-  var rect = svg.getBoundingClientRect();
-  var relX = clientX - rect.left;
-  var ratio = Math.max(0, Math.min(1, relX / rect.width));
-
-  var idx = Math.round(ratio * (arr.length - 1));
-  idx = Math.max(0, Math.min(arr.length - 1, idx));
-  var sample = arr[idx];
-  if(!sample) return;
-
-  var pctX = arr.length > 1 ? idx / (arr.length - 1) : 0.5;
-
-  tip.innerHTML =
-    '<span class="t">#'+(idx + 1)+' · '+fmtTime(sample.t)+'</span>' +
-    '<span class="v">'+sample.v+'ms</span>';
-  tip.style.left = (pctX * 100) + "%";
-  tip.style.top = "0";
-  tip.classList.add("on");
-}
-
-// ============ LIVE ============
-var LIVE_KEY = "mcst_live_v3";
-var LIVE_INT_KEY = "mcst_live_int_v2";
-var liveTimer = null;
-var countdownTimer = null;
-var liveEnabled = false;
-var liveIntervalSec = 10;
-var nextRefreshAt = 0;
-var refreshInFlight = false;
-
-function loadLivePrefs(){
-  var en = "0", iv = "10";
-  try {
-    en = localStorage.getItem(LIVE_KEY) || "0";
-    iv = localStorage.getItem(LIVE_INT_KEY) || "10";
-  } catch(_){}
-  liveEnabled = en === "1";
-  var n = parseInt(iv, 10);
-  liveIntervalSec = (n >= 1 && n <= 3600) ? n : 10;
-}
-
-function saveLivePrefs(){
-  try {
-    localStorage.setItem(LIVE_KEY, liveEnabled ? "1" : "0");
-    localStorage.setItem(LIVE_INT_KEY, String(liveIntervalSec));
-  } catch(_){}
-}
-
-function updateLiveLabel(){
-  var lbl = $("liveLabel");
-  if(!lbl) return;
-  lbl.textContent = liveEnabled ? "LIVE ON" : "LIVE OFF";
-}
-
-function updateCountdown(){
-  var el = $("nextRefresh");
-  if(!el) return;
-  if(!liveEnabled){
-    el.style.display = "none";
-    el.textContent = "";
-    return;
-  }
-  el.style.display = "inline-block";
-  var remain = Math.max(0, Math.ceil((nextRefreshAt - Date.now()) / 1000));
-  if(remain <= 3) el.classList.add("counting");
-  else el.classList.remove("counting");
-
-  var txt;
-  if(remain < 60) txt = remain + "s";
-  else if(remain < 3600){
-    var m = Math.floor(remain / 60);
-    var s = remain % 60;
-    txt = m + "m" + (s > 0 ? " " + s + "s" : "");
-  } else {
-    var h = Math.floor(remain / 3600);
-    var m2 = Math.floor((remain % 3600) / 60);
-    txt = h + "h" + (m2 > 0 ? " " + m2 + "m" : "");
-  }
-  el.textContent = "⟳ " + txt;
-}
-
-function startCountdown(){
-  if(countdownTimer) clearInterval(countdownTimer);
-  nextRefreshAt = Date.now() + liveIntervalSec * 1000;
-  updateCountdown();
-  countdownTimer = setInterval(updateCountdown, 200);
-}
-
-function stopCountdown(){
-  if(countdownTimer){ clearInterval(countdownTimer); countdownTimer = null; }
-  var el = $("nextRefresh");
-  if(el){ el.style.display = "none"; }
-}
-
-function tickLive(){
-  if(!$("out").querySelector(".live-indicator")){
-    startCountdown();
-    return;
-  }
-  if(refreshInFlight){
-    return;
-  }
-  refreshInFlight = true;
-  startCountdown();
-  Promise.resolve(check(true)).then(function(){ refreshInFlight = false; })
-                               .catch(function(){ refreshInFlight = false; });
-}
-
-function setLive(enabled){
-  liveEnabled = enabled;
-  saveLivePrefs();
-  var btn = $("liveBtn");
-  if(btn){
-    if(enabled) btn.classList.add("on");
-    else btn.classList.remove("on");
-  }
-  updateLiveLabel();
-  if(liveTimer){ clearInterval(liveTimer); liveTimer = null; }
-  if(enabled){
-    startCountdown();
-    liveTimer = setInterval(tickLive, liveIntervalSec * 1000);
-  } else {
-    stopCountdown();
+    LANDING_HTML = read("index.html");
+    PUBLIC_FILES["/style.css"] = { type: "text/css; charset=utf-8",           body: Buffer.from(read("style.css"), "utf8") };
+    PUBLIC_FILES["/app.js"]    = { type: "application/javascript; charset=utf-8", body: Buffer.from(read("app.js"), "utf8") };
+  } catch (e) {
+    LANDING_HTML = null;
+    console.error("[WARN] پوشه‌ی public/ (index.html, style.css, app.js) کنار server.js پیدا نشد: " + e.message);
+    console.error("[WARN] API کار می‌کند ولی صفحه‌ی وب سرو نمی‌شود.");
   }
 }
+loadPublic();
 
-function setLiveInterval(sec){
-  liveIntervalSec = sec;
-  saveLivePrefs();
-  if(liveEnabled){
-    if(liveTimer){ clearInterval(liveTimer); liveTimer = null; }
-    startCountdown();
-    liveTimer = setInterval(tickLive, liveIntervalSec * 1000);
-  } else {
-    updateCountdown();
-  }
-}
-
-function reflectIntervalInUI(){
-  var sel = $("liveInterval");
-  var cust = $("liveCustom");
-  if(!sel || !cust) return;
-  var presetVals = ["1","3","5","10","15","30","60","300"];
-  if(presetVals.indexOf(String(liveIntervalSec)) !== -1){
-    sel.value = String(liveIntervalSec);
-    cust.style.display = "none";
-    cust.value = "";
-  } else {
-    sel.value = "custom";
-    cust.style.display = "inline-block";
-    cust.value = String(liveIntervalSec);
-  }
-}
-
-(function initLive(){
-  loadLivePrefs();
-  reflectIntervalInUI();
-  var btn = $("liveBtn");
-  if(btn && liveEnabled) btn.classList.add("on");
-  updateLiveLabel();
-  if(liveEnabled){
-    startCountdown();
-    liveTimer = setInterval(tickLive, liveIntervalSec * 1000);
-  }
-})();
-
-// ============ RECENT ============
-function loadRecent(){ try { return JSON.parse(localStorage.getItem(RECENT_KEY)||"[]"); } catch(_){ return []; } }
-function saveRecent(l){ try { localStorage.setItem(RECENT_KEY, JSON.stringify(l.slice(0,RECENT_MAX))); } catch(_){} }
-
-function pushRecent(h, p, chosenEd, detectedEd){
-  var k = h+":"+(p||"auto")+":"+chosenEd;
-  var l = loadRecent().filter(function(x){ return x.k !== k; });
-  l.unshift({ k:k, h:h, p:p||"", e:chosenEd, d:detectedEd||chosenEd });
-  saveRecent(l); renderRecent();
-}
-
-function renderRecent(){
-  var l = loadRecent(), el = $("recent");
-  if(!l.length){ el.innerHTML = ""; return; }
-  el.innerHTML = l.map(function(x){
-    var label = escapeHtml(x.h) + (x.p ? ":"+escapeHtml(x.p) : "");
-    var tag = escapeHtml((x.e||"").toUpperCase());
-    var tagCls = x.e === "both" ? "tag both" : "tag";
-    var det = "";
-    if(x.e === "auto" && x.d && x.d !== "auto"){
-      det = '<span class="det">→'+escapeHtml(x.d.toUpperCase())+'</span>';
-    }
-    return '<button class="chip" data-h="'+escapeHtml(x.h)+'" data-p="'+escapeHtml(x.p)+'" data-e="'+escapeHtml(x.e)+'">'+
-      '<span class="'+tagCls+'">'+tag+'</span>'+label+det+'</button>';
-  }).join("");
-}
-
-function pingCls(ms){ if(ms==null) return ""; return ms < 80 ? "good" : ms < 200 ? "ok" : "bad"; }
-function pingTxt(ms){ return ms == null ? "—" : ms + "ms"; }
-
-function renderSample(sample){
-  if(!Array.isArray(sample) || !sample.length) return "";
-  var items = sample.slice(0, 20).map(function(p){
-    var raw = (p && p.name) ? String(p.name) : "?";
-    return '<span class="smp-item"><bdi>' + renderMOTD(raw) + '</bdi></span>';
-  }).join("");
-  return '<div class="smp">' +
-    '<div class="smp-ttl">▸ نمونه بازیکنان ('+sample.length+')</div>' +
-    '<div class="smp-list">'+items+'</div>' +
-    '</div>';
-}
-
-function renderBothCard(edition, r){
-  if(!r) return "";
-  var title = edition.toUpperCase();
-  var icon  = edition === "bedrock" ? "🟦" : "⛏";
-  var cls   = r.online ? "on" : "off";
-  var head, body;
-
-  if(r.online){
-    var p = r.players || {};
-    var v = r.version;
-    var ver = typeof v === "string" ? v : (v && v.name ? v.name : "—");
-    var proto = (v && typeof v === "object") ? v.protocol : r.protocol;
-    var motdHtml = renderMOTD(r.motd_raw || r.motd || "");
-
-    head = '<span class="ed-ico">'+icon+'</span>' +
-           '<span class="ed-name">'+title+'</span>' +
-           '<span class="status-badge on"><span class="dt"></span>آنلاین</span>';
-
-    body =
-      '<div class="both-stat">' +
-        '<span class="k">PLAYERS</span>' +
-        '<span class="v big">'+escapeHtml(p.online||0)+'/'+escapeHtml(p.max||0)+'</span>' +
-      '</div>' +
-      '<div class="both-stat">' +
-        '<span class="k">VERSION</span>' +
-        '<span class="v">'+escapeHtml(ver)+'</span>' +
-      '</div>' +
-      '<div class="both-stat">' +
-        '<span class="k">PING</span>' +
-        '<span class="v">'+pingTxt(r.ping)+'</span>' +
-      '</div>' +
-      (motdHtml ? '<div class="both-motd"><bdi>'+motdHtml+'</bdi></div>' : '');
-  } else {
-    head = '<span class="ed-ico">'+icon+'</span>' +
-           '<span class="ed-name">'+title+'</span>' +
-           '<span class="status-badge off"><span class="dt"></span>آفلاین</span>';
-    body = '<div class="both-err"><div>در دسترس نیست</div>' +
-           (r.error ? '<div class="code">'+escapeHtml(r.error)+'</div>' : '') + '</div>';
-  }
-
-  return '<div class="both-card '+cls+'">' +
-    '<div class="both-head">'+head+'</div>' +
-    body +
-  '</div>';
-}
-
-function render(data){
-  var el = $("out");
-
-  // === BOTH MODE ===
-  if(data.edition === "both"){
-    var anyOnline = !!data.online;
-    var headLabel = anyOnline ? "حداقل یکی آنلاین" : "هر دو آفلاین";
-    var cacheBadge = data.cached ? '<span class="cache-badge">⚡ cache</span>' : '';
-    var liveInd = liveEnabled ? '<div class="live-indicator"><span class="dt"></span>LIVE</div>' : '';
-    el.innerHTML =
-      '<div class="srv">' +
-        liveInd +
-        '<div class="head">' +
-          '<div class="badges">' +
-            '<div class="status-badge '+(anyOnline?'on':'off')+'">' +
-              '<span class="dt"></span>'+headLabel+
-            '</div>' +
-            cacheBadge +
-          '</div>' +
-        '</div>' +
-        '<div class="both-grid">' +
-          renderBothCard("java", data.java) +
-          renderBothCard("bedrock", data.bedrock) +
-        '</div>' +
-        '<div class="actions">' +
-          '<button class="primary" data-cv="'+escapeHtml(JSON.stringify(data,null,2))+'">📋 JSON</button>' +
-          '<button data-refresh="1">🔄 بروزرسانی</button>' +
-          '<button data-share="1">📤 اشتراک</button>' +
-        '</div>' +
-        '<details><summary>پاسخ JSON</summary><pre>'+escapeHtml(JSON.stringify(data,null,2))+'</pre></details>' +
-      '</div>';
-    return;
-  }
-
-  // === SINGLE EDITION ===
-  if(data.online === true){
-    var p = data.players || {};
-    var v = data.version;
-    var ver = typeof v === "string" ? v : (v && v.name ? v.name : "—");
-    var proto = (v && typeof v === "object") ? v.protocol : data.protocol;
-    var pct = p.max > 0 ? Math.min(100, Math.round(p.online / p.max * 100)) : 0;
-    var motdHtml = renderMOTD(data.motd_raw || data.motd || "");
-
-    var motdBlock = motdHtml
-      ? '<div class="motd"><bdi>' + motdHtml + '</bdi></div>'
-      : '<div class="motd motd-empty">— بدون MOTD —</div>';
-
-    // Hide software if equals version
-    var softwareClean = data.software;
-    if (softwareClean && ver && softwareClean.toLowerCase() === ver.toLowerCase()) {
-      softwareClean = null;
-    }
-
-    var addr = (data.queried_host || data.host || "") + (data.port ? ":"+data.port : "");
-    var srvHtml = data.srv
-      ? '<div class="srv-rec">SRV → ' + escapeHtml(data.srv.target) + ':' + data.srv.port + '</div>'
-      : '';
-    var iconHtml = (data.edition === "java" && data.favicon)
-      ? '<img class="icon" src="'+escapeHtml(data.favicon)+'" alt="icon">'
-      : '<div class="icon">'+(data.edition === "bedrock" ? "🟦" : "⛏")+'</div>';
-    var cacheBadge = data.cached ? '<span class="cache-badge">⚡ cache</span>' : '';
-    var liveInd = liveEnabled ? '<div class="live-indicator"><span class="dt"></span>LIVE</div>' : '';
-
-    var hostKey = data.queried_host || data.host || "";
-    var portKey = data.queried_port || data.port;
-    var edKey   = data.edition || "java";
-    var hadPings = getPings(hostKey, portKey, edKey).length > 0;
-    // پاسخ کش‌شده، پینگ قدیمی را تکرار می‌کند؛ فقط وقتی ثبتش کن که تاریخچه‌ی این سرور هنوز خالی است
-    if(!data.cached || !getPings(hostKey, portKey, edKey, PING_MAX).length) pushPing(hostKey, portKey, edKey, data.ping);
-    var shouldFlash = hadPings || liveEnabled;
-    var sparklineBlock = renderSparkline(hostKey, portKey, edKey, data.ping, shouldFlash);
-
-    el.innerHTML =
-      '<div class="srv">'+
-        liveInd +
-        '<div class="head">'+
-          '<div class="badges">'+
-            '<div class="status-badge on"><span class="dt"></span>آنلاین</div>'+
-            cacheBadge+
-          '</div>'+
-          (data.ping != null ? '<div class="ping '+pingCls(data.ping)+'">'+pingTxt(data.ping)+'</div>' : '')+
-        '</div>'+
-        '<div class="srv-id">'+
-          iconHtml+
-          '<div class="host-line">'+
-            '<span class="ed">'+escapeHtml((data.edition||"").toUpperCase())+'</span>'+
-            '<span class="ad">'+escapeHtml(addr)+'</span>'+
-            '<button class="copy-ic" data-cv="'+escapeHtml(addr)+'">📋</button>'+
-          '</div>'+
-          srvHtml+
-        '</div>'+
-        '<div class="players">'+
-          '<div class="ttl-row">'+
-            '<div class="lbl">▸ بازیکنان آنلاین</div>'+
-            '<div class="cnt">'+escapeHtml(p.online)+'<span class="mx">/'+escapeHtml(p.max)+'</span></div>'+
-          '</div>'+
-          '<div class="bar"><div class="bar-fill" style="width:'+pct+'%"></div></div>'+
-          renderSample(p.sample)+
-        '</div>'+
-        sparklineBlock +
-        '<div class="stats">'+
-          '<div class="st"><div class="lbl">VERSION</div><div class="val">'+escapeHtml(ver)+'</div></div>'+
-          '<div class="st"><div class="lbl">SOFTWARE</div><div class="val">'+escapeHtml(softwareClean||"—")+'</div></div>'+
-          '<div class="st"><div class="lbl">PROTOCOL</div><div class="val mono">'+escapeHtml(proto!=null?proto:"—")+'</div></div>'+
-          '<div class="st"><div class="lbl">LATENCY</div><div class="val mono">'+pingTxt(data.ping)+'</div></div>'+
-        '</div>'+
-        motdBlock+
-        '<div class="actions">'+
-          '<button class="primary" data-cv="'+escapeHtml(JSON.stringify(data,null,2))+'">📋 JSON</button>'+
-          '<button data-refresh="1">🔄 بروزرسانی</button>'+
-          '<button data-share="1">📤 اشتراک</button>'+
-        '</div>'+
-        '<details><summary>پاسخ JSON</summary><pre>'+escapeHtml(JSON.stringify(data,null,2))+'</pre></details>'+
-      '</div>';
-  } else {
-    var attempts = "";
-    if(Array.isArray(data.attempts) && data.attempts.length){
-      attempts = '<div class="smp"><div class="smp-ttl">▸ تلاش‌ها</div><div class="smp-list">'+
-        data.attempts.map(function(a){
-          return '<span class="smp-item">'+escapeHtml((a.edition||"").toUpperCase())+' — '+escapeHtml(a.error||"—")+'</span>';
-        }).join("")+'</div></div>';
-    }
-    var addr2 = (data.host||"")+(data.port?":"+data.port:"");
-    el.innerHTML =
-      '<div class="srv">'+
-        '<div class="head"><div class="badges"><div class="status-badge off"><span class="dt"></span>آفلاین</div></div></div>'+
-        '<div class="srv-id">'+
-          '<div class="icon">'+(data.edition==="bedrock"?"🟦":"⛏")+'</div>'+
-          '<div class="host-line">'+
-            '<span class="ed">'+escapeHtml((data.edition||"").toUpperCase())+'</span>'+
-            '<span class="ad">'+escapeHtml(addr2)+'</span>'+
-          '</div>'+
-        '</div>'+
-        '<div class="offline">'+
-          '<div class="ico">✕</div>'+
-          '<div class="ttl">سرور در دسترس نیست</div>'+
-          '<div class="dsc">پاسخی از سرور دریافت نشد یا آدرس اشتباه است.</div>'+
-          (data.error ? '<div class="code">'+escapeHtml(data.error)+'</div>' : '')+
-        '</div>'+
-        attempts+
-        '<details><summary>پاسخ JSON</summary><pre>'+escapeHtml(JSON.stringify(data,null,2))+'</pre></details>'+
-      '</div>';
-  }
-}
-
-function showLoading(){
-  $("out").innerHTML =
-    '<div class="srv"><div class="skel">'+
-    '<div class="sk big"></div><div class="sk mid"></div>'+
-    '<div class="sk"></div><div class="sk"></div><div class="sk"></div>'+
-    '</div></div>';
-}
-function showEmpty(){
-  $("out").innerHTML =
-    '<div class="card"><div class="state">'+
-    '<div class="ico">⛏</div>'+
-    '<div class="ttl">آماده بررسی</div>'+
-    '<div class="dsc">آدرس سرور رو وارد کن و دکمه بررسی رو بزن.</div>'+
-    '</div></div>';
-}
-function showError(msg){
-  $("out").innerHTML =
-    '<div class="card"><div class="state">'+
-    '<div class="ico">✕</div>'+
-    '<div class="ttl">خطا</div>'+
-    '<div class="dsc">'+escapeHtml(msg)+'</div>'+
-    '</div></div>';
-}
-
-var checkSeq = 0;
-var checkAbort = null;
-
-async function check(force){
-  var host = $("host").value.trim();
-  var port = $("port").value.trim();
-  var ed = $("edition").value;
-  if(!host){ toast("آدرس سرور رو وارد کن"); return; }
-
-  var isLiveRefresh = force && liveEnabled && !!$("out").querySelector(".live-indicator");
-  var btn = $("go");
-
-  if(isLiveRefresh){
-    btn.classList.add("live-pulse");
-    btn.querySelector("span:last-child").textContent = "⟳";
-  } else {
-    btn.classList.add("loading");
-    btn.querySelector("span:last-child").textContent = "در حال بررسی...";
-    showLoading();
-  }
-
-  var params = new URLSearchParams({ host: host, edition: ed });
-  if(port) params.set("port", port);
-  if(force) params.set("refresh", "1");
-
-  // درخواست قبلی که هنوز در راه است لغو می‌شود تا پاسخ کهنه روی جدید ننشیند
-  var mySeq = ++checkSeq;
-  if(checkAbort){ try { checkAbort.abort(); } catch(_){} }
-  checkAbort = (typeof AbortController !== "undefined") ? new AbortController() : null;
-
-  try {
-    var r = await fetch("/api/status?" + params.toString(), checkAbort ? { signal: checkAbort.signal } : undefined);
-    var data = null;
-    try { data = await r.json(); } catch(_){}
-    if(mySeq !== checkSeq) return;
-    if(data === null){
-      showError("پاسخ نامعتبر از سرور (HTTP " + r.status + ")");
-    } else if(!r.ok && data && data.error){
-      showError(data.error + (data.detail ? " — " + data.detail : "") +
-        (r.status === 429 && data.retry_after ? " (" + data.retry_after + "s)" : ""));
-    } else {
-      render(data);
-      if(data.online) pushRecent(host, port, ed, data.edition || ed);
-    }
-    try {
-      var up = new URLSearchParams();
-      up.set("host", host);
-      up.set("edition", ed);
-      if(port) up.set("port", port);
-      history.replaceState(null, "", "?" + up.toString());
-    } catch(_){}
-  } catch(e){
-    if(e && e.name === "AbortError") return;
-    showError(e.message || "خطای شبکه");
-  } finally {
-    if(mySeq === checkSeq){
-      btn.classList.remove("loading");
-      btn.classList.remove("live-pulse");
-      btn.querySelector("span:last-child").textContent = "بررسی سرور";
-      refreshInFlight = false;
-      if(liveEnabled) startCountdown();
-    }
-  }
-}
-
-// ============ EVENTS ============
-
-$("go").addEventListener("click", function(){ check(false); });
-$("host").addEventListener("keydown", function(e){ if(e.key === "Enter") check(false); });
-$("port").addEventListener("keydown", function(e){ if(e.key === "Enter") check(false); });
-
-$("themeBtn").addEventListener("click", function(){
-  var current = document.documentElement.getAttribute("data-theme") || "dark";
-  var next = current === "light" ? "dark" : "light";
-  applyTheme(next);
-  try { localStorage.setItem(THEME_KEY, next); } catch(_){}
-  toast(next === "light" ? "☀️ حالت روشن" : "🌙 حالت تاریک");
-});
-
-$("liveBtn").addEventListener("click", function(){
-  setLive(!liveEnabled);
-  if(liveEnabled){
-    toast("🔄 LIVE روشن ("+liveIntervalSec+"s)");
-    var h = $("host").value.trim();
-    if(h && $("out").querySelector(".live-indicator")){
-      check(true);
-    }
-  } else {
-    toast("⏸️ LIVE خاموش");
-  }
-});
-
-$("liveInterval").addEventListener("change", function(){
-  var v = this.value;
-  var cust = $("liveCustom");
-  if(v === "custom"){
-    cust.style.display = "inline-block";
-    cust.focus();
-    var n = parseInt(cust.value, 10);
-    if(Number.isFinite(n) && n >= 1 && n <= 3600){
-      setLiveInterval(n);
-      toast("⏱️ بازه: " + n + "s");
-    }
-  } else {
-    cust.style.display = "none";
-    var sec = parseInt(v, 10);
-    if(Number.isFinite(sec) && sec >= 1){
-      setLiveInterval(sec);
-      toast("⏱️ بازه: " + sec + "s");
-    }
-  }
-});
-
-$("liveCustom").addEventListener("change", function(){
-  var n = parseInt(this.value, 10);
-  if(!Number.isFinite(n) || n < 1){ n = 1; }
-  if(n > 3600) n = 3600;
-  this.value = String(n);
-  setLiveInterval(n);
-  toast("⏱️ بازه دلخواه: " + n + "s");
-});
-$("liveCustom").addEventListener("keydown", function(e){
-  if(e.key === "Enter") this.blur();
-});
-
-document.addEventListener("click", function(e){
-  var btn = e.target.closest("[data-spark]");
-  if(btn){
-    var action = btn.getAttribute("data-spark");
-    if(action === "mode"){
-      var val = btn.getAttribute("data-value");
-      if(["line","area","bars"].indexOf(val) !== -1){
-        sparkPrefs.mode = val;
-        saveSparkPrefs(sparkPrefs);
-        rerenderSparkline();
-      }
-    } else if(action === "toggle"){
-      var key = btn.getAttribute("data-key");
-      if(key === "smooth" || key === "grid"){
-        sparkPrefs[key] = !sparkPrefs[key];
-        saveSparkPrefs(sparkPrefs);
-        rerenderSparkline();
-      }
-    } else if(action === "window"){
-      var windows = [15, 30, 60, 120, 180];
-      var idx = windows.indexOf(sparkPrefs.window);
-      var next = windows[(idx + 1) % windows.length];
-      sparkPrefs.window = next;
-      saveSparkPrefs(sparkPrefs);
-      rerenderSparkline();
-      toast("نمونه‌ها: " + next);
-    }
-    return;
-  }
-
-  var chip = e.target.closest(".chip");
-  if(chip){
-    $("host").value = chip.dataset.h;
-    $("port").value = chip.dataset.p;
-    $("edition").value = chip.dataset.e;
-    check(false);
-    return;
-  }
-  var cv = e.target.closest("[data-cv]");
-  if(cv){ copy(cv.dataset.cv); return; }
-  var refresh = e.target.closest("[data-refresh]");
-  if(refresh){
-    check(true);
-    if(liveEnabled) setLive(true);
-    return;
-  }
-  var share = e.target.closest("[data-share]");
-  if(share){
-    var h = $("host").value.trim();
-    var pt = $("port").value.trim();
-    var edd = $("edition").value;
-    var up = new URLSearchParams();
-    up.set("host", h);
-    up.set("edition", edd);
-    if(pt) up.set("port", pt);
-    var url = location.origin + location.pathname + "?" + up.toString();
-    if(navigator.share){
-      navigator.share({
-        title: "CraftStatus — " + h,
-        text: "وضعیت سرور " + h,
-        url: url
-      }).then(function(){ toast("اشتراک گذاشته شد ✓"); })
-        .catch(function(){});
-    } else {
-      copy(url);
-    }
-    return;
-  }
-  var doc = e.target.closest(".doc");
-  if(doc){ copy(location.origin + doc.dataset.copy); return; }
-});
-
-function rerenderSparkline(){
-  var wrap = document.querySelector(".spark-wrap");
-  if(!wrap) return;
-  var srv = wrap.closest(".srv");
-  if(!srv) return;
-
-  var pingBadge = srv.querySelector(".ping");
-  var curPing = null;
-  if(pingBadge){
-    var m = /(\\d+)ms/.exec(pingBadge.textContent);
-    if(m) curPing = parseInt(m[1], 10);
-  }
-
-  var h = wrap.getAttribute("data-host") || "";
-  var pt = wrap.getAttribute("data-port") || "";
-  var e2 = wrap.getAttribute("data-ed") || "java";
-  var newSpark = renderSparkline(h, pt, e2, curPing, true);
-  wrap.outerHTML = newSpark;
-}
-
-renderRecent();
-showEmpty();
-
-(function loadFromUrl(){
-  try {
-    var p = new URLSearchParams(location.search);
-    var h = p.get("host");
-    var pt = p.get("port");
-    var e = p.get("edition");
-    if(h){
-      $("host").value = h;
-      if(pt) $("port").value = pt;
-      if(e && ["auto","java","bedrock","both"].indexOf(e) !== -1){
-        $("edition").value = e;
-      }
-      setTimeout(function(){ check(false); }, 250);
-    }
-  } catch(_){}
-})();
-
-/* ===== Tabs + API docs ===== */
-(function(){
-  var tabs = document.querySelectorAll(".tab");
-  function showTab(name, push){
-    for(var i=0;i<tabs.length;i++){
-      var on = tabs[i].getAttribute("data-tab") === name;
-      tabs[i].classList.toggle("on", on);
-      tabs[i].setAttribute("aria-selected", on ? "true" : "false");
-    }
-    $("tab-check").hidden = name !== "check";
-    $("tab-api").hidden = name !== "api";
-    if(push){
-      try { history.replaceState(null, "", name === "api" ? "#api" : location.pathname + location.search); } catch(e){}
-    }
-  }
-  for(var i=0;i<tabs.length;i++){
-    tabs[i].addEventListener("click", function(){ showTab(this.getAttribute("data-tab"), true); window.scrollTo(0, 0); });
-  }
-  if(location.hash === "#api") showTab("api", false);
-  window.addEventListener("hashchange", function(){ showTab(location.hash === "#api" ? "api" : "check", false); });
-
-  var base = location.origin;
-  var bases = document.querySelectorAll(".baseurl");
-  for(var b=0;b<bases.length;b++) bases[b].textContent = base;
-  var pres = document.querySelectorAll("#tab-api pre");
-  for(var p=0;p<pres.length;p++) pres[p].textContent = pres[p].textContent.split("https://YOUR-SITE").join(base);
-
-  $("tab-api").addEventListener("click", function(e){
-    var g = e.target.closest("[data-goto]");
-    if(g){
-      var el = $(g.getAttribute("data-goto"));
-      if(el) el.scrollIntoView({behavior:"smooth", block:"start"});
-      return;
-    }
-    var cc = e.target.closest("[data-cc]");
-    if(cc){
-      var pre = cc.parentNode.querySelector("pre");
-      if(pre) copy(pre.textContent);
-      return;
-    }
-    var tr = e.target.closest("[data-try]");
-    if(tr){
-      var path = tr.getAttribute("data-try");
-      var out = tr.nextElementSibling;
-      if(!out || !out.classList.contains("tryout")) return;
-      out.textContent = "";
-      if(path.indexOf("/api/badge") === 0){
-        var img = document.createElement("img");
-        img.alt = "badge";
-        img.src = path + "&_=" + Date.now();
-        out.appendChild(img);
-        return;
-      }
-      tr.disabled = true;
-      out.textContent = "...";
-      fetch(path).then(function(r){ return r.text(); }).then(function(t){
-        var s = t;
-        try { s = JSON.stringify(JSON.parse(t), function(k, v){
-          return (typeof v === "string" && v.length > 120) ? v.slice(0, 40) + "…" : v;
-        }, 2); } catch(_){}
-        out.textContent = "";
-        var box = document.createElement("div"); box.className = "codeblk";
-        var pr = document.createElement("pre"); pr.textContent = s;
-        box.appendChild(pr); out.appendChild(box);
-      }).catch(function(){ out.textContent = "خطا در ارتباط"; })
-        .then(function(){ tr.disabled = false; });
-    }
-  });
-})();
-</script>
-</body>
-</html>`;
+const NO_PAGE_HTML = "<!DOCTYPE html><meta charset=utf-8><title>CraftStatus</title>" +
+  "<body style=\"font-family:sans-serif;padding:24px\"><h3>CraftStatus API</h3>" +
+  "<p>public/ folder not found next to server.js. API: <code>/api/status?host=...</code></p>";
 
 // =====================================================================
 // Cache key normalization
@@ -3857,53 +1557,37 @@ async function handleStatus(req, res, url, forcedEdition) {
 
   const skipCache = query.refresh === "1";
   const cacheKey = makeCacheKey(host, port, edition, prefer);
-  if (!skipCache) {
-    const cached = cacheGet(cacheKey);
-    if (cached) {
-      metrics.cacheHits++;
-      return sendJson(
-        res, 200,
-        Object.assign({}, cached, { cached: true }),
-        { "X-Cache": "HIT" }
-      );
-    }
-    metrics.cacheMisses++;
-  }
 
   if (isPrivateHost(host)) {
     return sendJson(res, 400, {
       success: false,
-      error: "This host is blocked for security reasons (private/reserved address).",
-      code: "PRIVATE_ADDRESS"
+      error: blockMessage(host),
+      code: blockCode(host)
     });
   }
 
+  const runner = () => {
+    const p = hasPort ? port : null;
+    if (edition === "auto")    return autoDetect(host, p, timeout, prefer);
+    if (edition === "java")    return checkJava(host, p, timeout);
+    if (edition === "bedrock") return checkBedrock(host, p, timeout);
+    return checkBoth(host, p, timeout);
+  };
+
   try {
-    let result;
-    if (edition === "auto") {
-      result = await autoDetect(host, hasPort ? port : null, timeout, prefer);
-    } else if (edition === "java") {
-      result = await checkJava(host, hasPort ? port : null, timeout);
-    } else if (edition === "bedrock") {
-      result = await checkBedrock(host, hasPort ? port : null, timeout);
-    } else if (edition === "both") {
-      result = await checkBoth(host, hasPort ? port : null, timeout);
-    }
-    if (result) cacheSet(cacheKey, result);
-    sendJson(res, 200, result, { "X-Cache": skipCache ? "BYPASS" : "MISS" });
+    const { value, state } = await cachedCheck(cacheKey, runner, skipCache);
+    const cached = state === "HIT" || state === "THROTTLE";
+    sendJson(res, 200, cached ? Object.assign({}, value, { cached: true }) : value, { "X-Cache": state });
   } catch (err) {
+    if (err && err.code === "BUSY") return sendBusy(res);
     metrics.errors++;
     sendJson(res, 500, {
       success: false,
-      error: "Internal error while checking server status",
-      detail: String(err && err.message ? err.message : err)
+      error: "Internal error while checking server status"
     });
   }
 }
 
-// =====================================================================
-// /api/badge  — SVG badge (برای README، دیسکورد، سایت)
-// =====================================================================
 function xmlEscape(v) {
   return String(v).replace(/[<>&"']/g, c =>
     ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -3959,24 +1643,21 @@ async function handleBadge(req, res, url) {
   const pc = validatePort(q.get("port") || hp.port);
   if (!pc.ok) return send("minecraft", "invalid port", "#9ca3af", 60);
   const port = pc.value;
-  if (isPrivateHost(host)) return send("minecraft", "blocked", "#9ca3af", 60);
+  if (isPrivateHost(host)) return send("minecraft", isIPv6Host(host) ? "no ipv6" : "blocked", "#9ca3af", 60);
 
   const label = (q.get("label") || host).replace(/[^\p{L}\p{N} ._:@-]/gu, "").slice(0, 32) || host;
   const key = makeCacheKey(host, port, edition, null);
-  let result = cacheGet(key);
-  if (result) metrics.cacheHits++;
-  else {
-    metrics.cacheMisses++;
-    try {
-      const timeout = clampTimeout(q.get("timeout"));
-      result = edition === "java"    ? await checkJava(host, port, timeout)
-             : edition === "bedrock" ? await checkBedrock(host, port, timeout)
-             :                         await autoDetect(host, port, timeout, null);
-      if (result) cacheSet(key, result);
-    } catch (_) {
-      metrics.errors++;
-      return send(label, "error", "#9ca3af", 30);
-    }
+  const timeout = clampTimeout(q.get("timeout"));
+  const runner = () => edition === "java"    ? checkJava(host, port, timeout)
+                     : edition === "bedrock" ? checkBedrock(host, port, timeout)
+                     :                         autoDetect(host, port, timeout, null);
+  let result;
+  try {
+    result = (await cachedCheck(key, runner, false)).value;
+  } catch (e) {
+    if (e && e.code === "BUSY") return send(label, "busy", "#9ca3af", 5);
+    metrics.errors++;
+    return send(label, "error", "#9ca3af", 30);
   }
   const b = badgeFromResult(result);
   send(label, b.message, b.color, Math.max(15, Math.round(CACHE_TTL / 1000)));
@@ -4007,6 +1688,19 @@ async function handleBatch(req, res, url) {
     return sendJson(res, 400, { success: false, error: "edition must be one of: " + EDITIONS.join(", ") });
   }
   const timeout = clampTimeout(url.searchParams.get("timeout"));
+
+  // هر هاست اضافه در batch هم یک واحد از rate limit مصرف می‌کند (جلوگیری از تقویت)
+  if (parts.length > 1) {
+    const ip = getClientIp(req);
+    for (let k = 1; k < parts.length; k++) {
+      const rl = rateLimit(ip);
+      if (!rl.allowed) {
+        metrics.rateLimited++;
+        res.setHeader("Retry-After", String(rl.retryAfter));
+        return sendJson(res, 429, { success: false, error: "Too many requests. Try again later.", retry_after: rl.retryAfter });
+      }
+    }
+  }
   metrics.byEdition[edition]++;
 
   const items = parts.map(spec => {
@@ -4016,7 +1710,7 @@ async function handleBatch(req, res, url) {
       hostPart = spec.slice(0, idx);
       portPart = Number(spec.slice(idx + 1));
     }
-    return { host: hostPart.trim(), port: portPart };
+    return { host: toAsciiHost(hostPart), port: portPart };
   });
 
   const results = await Promise.all(items.map(async (item) => {
@@ -4027,20 +1721,17 @@ async function handleBatch(req, res, url) {
 
     try {
       const key = makeCacheKey(hc.value, pc.value, edition, null);
-      const cached = cacheGet(key);
-      if (cached) {
-        metrics.cacheHits++;
-        return Object.assign({}, cached, { cached: true });
-      }
-      metrics.cacheMisses++;
-      let r;
-      if (edition === "auto")         r = await autoDetect(hc.value, pc.value, timeout, null);
-      else if (edition === "java")    r = await checkJava(hc.value, pc.value, timeout);
-      else if (edition === "bedrock") r = await checkBedrock(hc.value, pc.value, timeout);
-      else if (edition === "both")    r = await checkBoth(hc.value, pc.value, timeout);
-      if (r) cacheSet(key, r);
-      return r;
+      const p = pc.value;
+      const runner = () => {
+        if (edition === "auto")    return autoDetect(hc.value, p, timeout, null);
+        if (edition === "java")    return checkJava(hc.value, p, timeout);
+        if (edition === "bedrock") return checkBedrock(hc.value, p, timeout);
+        return checkBoth(hc.value, p, timeout);
+      };
+      const { value, state } = await cachedCheck(key, runner, false);
+      return (state === "HIT" || state === "THROTTLE") ? Object.assign({}, value, { cached: true }) : value;
     } catch (e) {
+      if (e && e.code === "BUSY") return { success: false, host: hc.value, error: "BUSY" };
       return { success: false, host: hc.value, error: "CHECK_FAILED" };
     }
   }));
@@ -4067,12 +1758,12 @@ async function handleDns(req, res, url) {
   if (isPrivateHost(host)) {
     return sendJson(res, 400, {
       success: false,
-      error: "This host is blocked for security reasons (private/reserved address).",
-      code: "PRIVATE_ADDRESS"
+      error: blockMessage(host),
+      code: blockCode(host)
     });
   }
 
-  const out = { success: true, host, srv: null, a: [], aaaa: [], errors: {} };
+  const out = { success: true, host, srv: null, a: [], errors: {} };
 
   try {
     const records = await safeResolveSrv("_minecraft._tcp." + host);
@@ -4085,16 +1776,11 @@ async function handleDns(req, res, url) {
   try { out.a = await safeResolve4(host); }
   catch (e) { out.errors.a = e.code || e.message; }
 
-  try { out.aaaa = await safeResolve6(host); }
-  catch (e) { out.errors.aaaa = e.code || e.message; }
-
-  if (out.srv && out.srv.length && !out.a.length && !out.aaaa.length) {
+  if (out.srv && out.srv.length && !out.a.length) {
     out.srv.sort((a,b) => (a.priority - b.priority) || (b.weight - a.weight));
     const srvTarget = out.srv[0].target;
     try { out.srv_target_a = await safeResolve4(srvTarget); }
     catch (e) { out.errors.srv_target_a = e.code || e.message; }
-    try { out.srv_target_aaaa = await safeResolve6(srvTarget); }
-    catch (e) { out.errors.srv_target_aaaa = e.code || e.message; }
   }
 
   if (out.srv && out.srv.length) {
@@ -4125,6 +1811,11 @@ function handleMetrics(req, res) {
       errors: metrics.errors
     },
     by_edition: Object.assign({}, metrics.byEdition),
+    load: {
+      active_checks: activeChecks,
+      max_concurrent_checks: MAX_CONCURRENT_CHECKS,
+      busy_rejected: metrics.busyRejected
+    },
     cache: {
       size: cache.size,
       max: CACHE_MAX,
@@ -4133,6 +1824,9 @@ function handleMetrics(req, res) {
       ttl_ms: CACHE_TTL,
       hits: metrics.cacheHits,
       misses: metrics.cacheMisses,
+      coalesced: metrics.coalesced,
+      refresh_throttled: metrics.refreshThrottled,
+      refresh_min_ms: REFRESH_MIN_MS,
       hit_ratio: totalLookups > 0 ? Number((metrics.cacheHits / totalLookups).toFixed(4)) : 0,
       srv_size: srvCache.size,
       srv_max: SRV_CACHE_MAX,
@@ -4164,7 +1858,7 @@ const server = http.createServer(async (req, res) => {
     // لوگو/آیکون/تصویر اشتراک‌گذاری/manifest/robots: ارزان و بدون rate-limit
     if (req.method === "GET" || req.method === "HEAD") {
       const assetPath = String(req.url).split("?")[0];
-      const asset = getAssets()[assetPath];
+      const asset = getAssets()[assetPath] || PUBLIC_FILES[assetPath];
       if (asset) {
         res.writeHead(200, {
           "Content-Type": asset.type,
@@ -4193,15 +1887,16 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 405, { success: false, error: "Method not allowed" });
     }
 
-    const url = new URL(req.url, "http://" + (req.headers.host || "localhost"));
-    const path = url.pathname;
+    const url = new URL(req.url, "http://localhost");
+    let path = url.pathname;
+    if (path.length > 1 && path.endsWith("/")) path = path.replace(/\/+$/, "") || "/";
 
     // HEAD فقط برای صفحه‌ی اصلی و health (مانیتورهایی مثل UptimeRobot)
     if (isHead && path !== "/" && path !== "/index.html" && path !== "/api/health") {
       return sendJson(res, 405, { success: false, error: "Method not allowed" });
     }
 
-    if (path === "/" || path === "/index.html") return sendHtml(res, LANDING_HTML.replace(/__ORIGIN__/g, originFor(req)));
+    if (path === "/" || path === "/index.html") return sendHtml(res, LANDING_HTML ? LANDING_HTML.replace(/__ORIGIN__/g, originFor(req)) : NO_PAGE_HTML);
 
     if (path === "/api/health") {
       return sendJson(res, 200, {
@@ -4232,6 +1927,10 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// پشت پروکسی‌هایی مثل Render، keepAlive پیش‌فرض Node (۵ ثانیه) باعث 502 پراکنده می‌شود
+server.keepAliveTimeout = 65 * 1000;
+server.headersTimeout   = 66 * 1000;
+
 server.on("connection", (socket) => { try { socket.setNoDelay(true); } catch(_) {} });
 
 // =====================================================================
@@ -4243,6 +1942,7 @@ function shutdown(signal) {
   shuttingDown = true;
   console.log("\n[" + signal + "] Shutting down...");
   server.close(() => { console.log("HTTP server closed."); process.exit(0); });
+  try { server.closeIdleConnections && server.closeIdleConnections(); } catch (_) {}
   setTimeout(() => process.exit(1), 8000).unref();
 }
 
